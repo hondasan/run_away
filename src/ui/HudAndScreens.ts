@@ -1,0 +1,1134 @@
+import {
+  DIFFICULTY_CONFIG,
+  type Difficulty,
+  type GameResult,
+  type LocationContext,
+  type SpawnArea,
+} from '../types/map';
+import type { MapData } from '../world/MapData';
+
+export type MapViewMode = 'mini' | 'full' | 'hidden';
+
+export interface UiHandlers {
+  onStart: (difficulty: Difficulty, area: SpawnArea) => void;
+  onResume: () => void;
+  onRetry: () => void;
+  onBackToTitle: () => void;
+  onPauseRequest: () => void;
+  onTouchMove: (x: number, y: number) => void;
+  onTouchLook: (dx: number, dy: number) => void;
+  onTouchSprintChange: (active: boolean) => void;
+  onTouchCrouchToggle: () => boolean;
+  onTouchFlashlightToggle: () => void;
+  onTouchFlashStrobe: () => void;
+  onTouchViewToggle: () => void;
+  onTouchHideToggle: () => void;
+}
+
+export class HudAndScreens {
+  private readonly root: HTMLElement;
+  private selectedDifficulty: Difficulty = 'normal';
+  private selectedArea: SpawnArea = 'random';
+  private mapViewMode: MapViewMode = 'mini';
+
+  private loadingScreen!: HTMLElement;
+  private loadingText!: HTMLElement;
+  private titleScreen!: HTMLElement;
+  private pauseScreen!: HTMLElement;
+  private resultScreen!: HTMLElement;
+  private hudLayer!: HTMLElement;
+
+  private vignetteEl!: HTMLElement;
+  private hideFrameEl!: HTMLElement;
+  private flashOverlayEl!: HTMLElement;
+  private chaseStatusEl!: HTMLElement;
+  private spawnBannerEl!: HTMLElement;
+  private spawnAddrEl!: HTMLElement;
+  private promptEl!: HTMLElement;
+  private statusEl!: HTMLElement;
+  private staminaWrapEl!: HTMLElement;
+  private staminaFillEl!: HTMLElement;
+
+  // 現在地ナビUI
+  private locAddrEl!: HTMLElement;
+  private locSubEl!: HTMLElement;
+  private locGoalEl!: HTMLElement;
+  private compassTrackEl!: HTMLElement;
+  private minimapWrapEl!: HTMLElement;
+  private minimapCanvas!: HTMLCanvasElement;
+  private minimapCaptionEl!: HTMLElement;
+  private fullmapWrapEl!: HTMLElement;
+  private fullmapCanvas!: HTMLCanvasElement;
+
+  private resultTitleEl!: HTMLElement;
+  private resultSubEl!: HTMLElement;
+  private resultStatsEl!: HTMLElement;
+  private resultCanvas!: HTMLCanvasElement;
+
+  private touchControlsEl!: HTMLElement;
+  private touchPauseBtn!: HTMLElement;
+  private touchMapBtn!: HTMLElement;
+  private joystickZoneEl!: HTMLElement;
+  private joystickKnobEl!: HTMLElement;
+  private touchSprintBtn!: HTMLElement;
+  private touchCrouchBtn!: HTMLElement;
+  private touchLightBtn!: HTMLElement;
+  private touchFlashBtn!: HTMLElement;
+  private touchViewBtn!: HTMLElement;
+  private touchHideBtn!: HTMLElement;
+
+  private baseMapCanvas: HTMLCanvasElement | null = null;
+  private mapDataRef: MapData | null = null;
+  private bannerTimer = 0;
+  private chaseToastTimer = 0;
+  private chaseToastText = '';
+  private chaseToastTone: 'danger' | 'safe' | 'flash' = 'danger';
+  private flashOverlayAlpha = 0;
+  private touchModeEnabled = false;
+  private isPlayingActive = false;
+
+  constructor(root: HTMLElement, handlers: UiHandlers) {
+    this.root = root;
+    this.renderBaseDom(handlers);
+  }
+
+  private renderBaseDom(handlers: UiHandlers): void {
+    const diffs = (['normal', 'hard', 'nightmare'] as Difficulty[])
+      .map((key) => {
+        const cfg = DIFFICULTY_CONFIG[key];
+        return `
+          <button class="diff-btn ${key === this.selectedDifficulty ? 'active' : ''}" data-diff="${key}">
+            <span class="diff-name">${cfg.label}</span>
+            <span class="diff-desc">${cfg.subtitle}</span>
+          </button>
+        `;
+      })
+      .join('');
+
+    this.root.innerHTML = `
+      <div id="loading-screen" class="screen-overlay">
+        <div class="loading-box">
+          <div style="font-size: 20px; font-weight: 700; margin-bottom: 10px;">札幌市南区・澄川 地形データ読込中...</div>
+          <div id="loading-text">国土地理院標高・道路網・建物を構築しています</div>
+        </div>
+      </div>
+
+      <div id="title-screen" class="screen-overlay hidden">
+        <div class="title-card">
+          <div class="title-badge">SAPPORO MINAMI-KU / SUMIKAWA 1-6 &amp; SUMIKAWA 5-JO</div>
+          <h1 class="title-heading">SUMIKAWA ESCAPE</h1>
+          <p class="title-sub">
+            真冬の深夜、雪の降る札幌市南区・澄川（澄川5条エリアまで実測再現）。<br>
+            実測地図・方位コンパス・街の看板を頼りに、「青い追跡者」から逃げ切って<strong>澄川駅</strong>へ辿り着け。
+          </p>
+
+          <div class="area-selector">
+            <button class="area-btn active" data-area="random">澄川全域（ランダム）</button>
+            <button class="area-btn" data-area="sumikawa5">澄川5条（澄川小・公園周辺）</button>
+            <button class="area-btn" data-area="hiragishi">平岸通・商店街（純連・店舗街）</button>
+          </div>
+
+          <div class="difficulty-grid">${diffs}</div>
+
+          <div class="controls-box">
+            <div class="ctrl-item"><kbd>WASD</kbd> 移動 / マウスで視点</div>
+            <div class="ctrl-item"><kbd>Shift</kbd> ダッシュ / <kbd>Ctrl</kbd> しゃがみ</div>
+            <div class="ctrl-item"><kbd>F</kbd> 懐中電灯 / <kbd>E</kbd> 隠れる</div>
+            <div class="ctrl-item"><kbd>Q</kbd> 閃光目くらまし（25秒CT）</div>
+            <div class="ctrl-item"><kbd>V</kbd> FPS/TPS / <kbd>M</kbd> 地図切替</div>
+            <div class="ctrl-item"><kbd>iPad</kbd> 左スティック移動・右スワイプ視点</div>
+          </div>
+
+          <button id="start-btn" class="primary-btn">澄川の深夜へ出る（スタート）</button>
+        </div>
+      </div>
+
+      <div id="hud-layer" class="hud-layer hidden">
+        <div class="film-grain"></div>
+        <div id="danger-vignette" class="danger-vignette"></div>
+        <div id="flash-overlay" class="flash-overlay"></div>
+        <div id="hide-frame" class="hide-frame hidden"></div>
+        <div class="crosshair"></div>
+        <div id="chase-status" class="chase-status hidden"></div>
+
+        <!-- 左上：常時現在地パネル -->
+        <div class="location-panel">
+          <div id="loc-addr" class="loc-addr">札幌市南区 澄川</div>
+          <div id="loc-sub" class="loc-sub">周辺情報を取得中...</div>
+          <div id="loc-goal" class="loc-goal">目標：澄川駅</div>
+        </div>
+
+        <!-- 上部中央：方位コンパスバー -->
+        <div class="compass-bar">
+          <div id="compass-track" class="compass-track"></div>
+          <div class="compass-needle">▼</div>
+        </div>
+
+        <!-- 右上：澄川実地図ミニマップ（追跡者は非表示） -->
+        <div id="minimap-wrap" class="minimap-wrap">
+          <canvas id="minimap-canvas" class="minimap-canvas" width="204" height="204"></canvas>
+          <div id="minimap-caption" class="minimap-caption">澄川GPS [M] 拡大/非表示</div>
+        </div>
+
+        <!-- Mキー拡大全体マップ -->
+        <div id="fullmap-wrap" class="fullmap-wrap hidden">
+          <div class="fullmap-title">札幌市南区 澄川 実測マップ（タップ / [M] 閉じる）</div>
+          <canvas id="fullmap-canvas" class="fullmap-canvas" width="390" height="520"></canvas>
+        </div>
+
+        <button id="touch-pause-btn" class="touch-pause-btn hidden">Ⅱ ポーズ</button>
+        <button id="touch-map-btn" class="touch-map-btn hidden">地図</button>
+
+        <div id="touch-controls" class="touch-controls hidden">
+          <div id="joystick-zone" class="joystick-zone">
+            <div id="joystick-knob" class="joystick-knob"></div>
+          </div>
+          <div class="touch-actions">
+            <button id="touch-sprint-btn" class="touch-btn">ダッシュ</button>
+            <button id="touch-crouch-btn" class="touch-btn">しゃがみ</button>
+            <button id="touch-light-btn" class="touch-btn active">ライト</button>
+            <button id="touch-flash-btn" class="touch-btn flash-btn">閃光Q</button>
+            <button id="touch-view-btn" class="touch-btn">視点FPS</button>
+            <button id="touch-hide-btn" class="touch-btn hide-btn">隠れる</button>
+          </div>
+        </div>
+
+        <div id="spawn-banner" class="spawn-banner hidden">
+          <div id="spawn-addr" class="spawn-addr"></div>
+          <div class="spawn-goal-hint">澄川駅を目指せ（右上の澄川マップ・上部コンパスで方角確認）</div>
+        </div>
+
+        <div id="hud-prompt" class="hud-prompt hidden"></div>
+
+        <div id="hud-bottom-left" class="hud-bottom-left"></div>
+        <div id="stamina-wrap" class="stamina-wrap" style="opacity: 0;">
+          <div id="stamina-fill" class="stamina-fill"></div>
+        </div>
+      </div>
+
+      <div id="pause-screen" class="screen-overlay hidden">
+        <div class="pause-card">
+          <h2 style="font-size: 24px; letter-spacing: 0.1em;">PAUSED</h2>
+          <p style="margin-top: 8px; font-size: 13px; color: #9cb2ce;">画面クリックでマウス操作に戻ります</p>
+          <div class="pause-actions">
+            <button id="resume-btn" class="primary-btn" style="margin-top: 8px;">逃走を再開する</button>
+            <button id="pause-retry-btn" class="secondary-btn">別地点からリトライ</button>
+            <button id="pause-title-btn" class="secondary-btn">タイトルへ戻る</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="result-screen" class="screen-overlay hidden">
+        <div class="result-card">
+          <div>
+            <div id="result-title" class="result-title"></div>
+            <div id="result-sub" style="margin-top: 6px; font-size: 13px; color: #9cb2ce;"></div>
+            <div id="result-stats" class="result-stats"></div>
+            <div class="result-actions">
+              <button id="retry-btn" class="primary-btn" style="margin-top: 0; flex: 1;">もう一度逃げる</button>
+              <button id="title-btn" class="secondary-btn">タイトルへ</button>
+            </div>
+          </div>
+          <div style="text-align: center;">
+            <canvas id="result-map-canvas" class="result-map-canvas" width="270" height="360"></canvas>
+            <div style="margin-top: 6px; font-size: 11px; color: #8ea6c5;">
+              <span style="color: #38bdf8;">■ あなた</span> ／
+              <span style="color: #f87171;">■ 青鬼</span> ／
+              <span style="color: #34d399;">● 澄川駅</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.loadingScreen = this.root.querySelector('#loading-screen')!;
+    this.loadingText = this.root.querySelector('#loading-text')!;
+    this.titleScreen = this.root.querySelector('#title-screen')!;
+    this.pauseScreen = this.root.querySelector('#pause-screen')!;
+    this.resultScreen = this.root.querySelector('#result-screen')!;
+    this.hudLayer = this.root.querySelector('#hud-layer')!;
+
+    this.vignetteEl = this.root.querySelector('#danger-vignette')!;
+    this.hideFrameEl = this.root.querySelector('#hide-frame')!;
+    this.flashOverlayEl = this.root.querySelector('#flash-overlay')!;
+    this.chaseStatusEl = this.root.querySelector('#chase-status')!;
+    this.spawnBannerEl = this.root.querySelector('#spawn-banner')!;
+    this.spawnAddrEl = this.root.querySelector('#spawn-addr')!;
+    this.promptEl = this.root.querySelector('#hud-prompt')!;
+    this.statusEl = this.root.querySelector('#hud-bottom-left')!;
+    this.staminaWrapEl = this.root.querySelector('#stamina-wrap')!;
+    this.staminaFillEl = this.root.querySelector('#stamina-fill')!;
+
+    this.locAddrEl = this.root.querySelector('#loc-addr')!;
+    this.locSubEl = this.root.querySelector('#loc-sub')!;
+    this.locGoalEl = this.root.querySelector('#loc-goal')!;
+    this.compassTrackEl = this.root.querySelector('#compass-track')!;
+    this.minimapWrapEl = this.root.querySelector('#minimap-wrap')!;
+    this.minimapCanvas = this.root.querySelector('#minimap-canvas')!;
+    this.minimapCaptionEl = this.root.querySelector('#minimap-caption')!;
+    this.fullmapWrapEl = this.root.querySelector('#fullmap-wrap')!;
+    this.fullmapCanvas = this.root.querySelector('#fullmap-canvas')!;
+
+    this.resultTitleEl = this.root.querySelector('#result-title')!;
+    this.resultSubEl = this.root.querySelector('#result-sub')!;
+    this.resultStatsEl = this.root.querySelector('#result-stats')!;
+    this.resultCanvas = this.root.querySelector('#result-map-canvas')!;
+
+    this.touchControlsEl = this.root.querySelector('#touch-controls')!;
+    this.touchPauseBtn = this.root.querySelector('#touch-pause-btn')!;
+    this.touchMapBtn = this.root.querySelector('#touch-map-btn')!;
+    this.joystickZoneEl = this.root.querySelector('#joystick-zone')!;
+    this.joystickKnobEl = this.root.querySelector('#joystick-knob')!;
+    this.touchSprintBtn = this.root.querySelector('#touch-sprint-btn')!;
+    this.touchCrouchBtn = this.root.querySelector('#touch-crouch-btn')!;
+    this.touchLightBtn = this.root.querySelector('#touch-light-btn')!;
+    this.touchFlashBtn = this.root.querySelector('#touch-flash-btn')!;
+    this.touchViewBtn = this.root.querySelector('#touch-view-btn')!;
+    this.touchHideBtn = this.root.querySelector('#touch-hide-btn')!;
+
+    this.minimapWrapEl.addEventListener('click', () => this.cycleMapMode());
+    this.fullmapWrapEl.addEventListener('click', () => this.cycleMapMode());
+    this.touchPauseBtn.addEventListener('click', () => handlers.onPauseRequest());
+    this.touchMapBtn.addEventListener('click', () => this.cycleMapMode());
+
+    this.setupTouchInputs(handlers);
+
+    this.root.querySelectorAll('.area-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const area = (btn as HTMLElement).dataset.area as SpawnArea;
+        this.selectedArea = area;
+        this.root.querySelectorAll('.area-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+      });
+    });
+
+    this.root.querySelectorAll('.diff-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const diff = (btn as HTMLElement).dataset.diff as Difficulty;
+        this.selectedDifficulty = diff;
+        this.root.querySelectorAll('.diff-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+      });
+    });
+
+    this.root.querySelector('#start-btn')!.addEventListener('click', () => {
+      handlers.onStart(this.selectedDifficulty, this.selectedArea);
+    });
+    this.root.querySelector('#resume-btn')!.addEventListener('click', () => handlers.onResume());
+    this.root.querySelector('#pause-retry-btn')!.addEventListener('click', () => handlers.onRetry());
+    this.root.querySelector('#pause-title-btn')!.addEventListener('click', () => handlers.onBackToTitle());
+    this.root.querySelector('#retry-btn')!.addEventListener('click', () => handlers.onRetry());
+    this.root.querySelector('#title-btn')!.addEventListener('click', () => handlers.onBackToTitle());
+  }
+
+  public initMapData(mapData: MapData): void {
+    this.mapDataRef = mapData;
+    this.buildOffscreenBaseMap(mapData);
+  }
+
+  public cycleMapMode(): void {
+    if (this.mapViewMode === 'mini') this.mapViewMode = 'full';
+    else if (this.mapViewMode === 'full') this.mapViewMode = 'hidden';
+    else this.mapViewMode = 'mini';
+    this.syncMapVisibility();
+  }
+
+  private syncMapVisibility(): void {
+    this.minimapWrapEl.classList.toggle('hidden', this.mapViewMode !== 'mini');
+    this.fullmapWrapEl.classList.toggle('hidden', this.mapViewMode !== 'full');
+  }
+
+  public setLoadingStatus(text: string): void {
+    this.loadingText.textContent = text;
+  }
+
+  public showTitle(): void {
+    this.isPlayingActive = false;
+    this.loadingScreen.classList.add('hidden');
+    this.pauseScreen.classList.add('hidden');
+    this.resultScreen.classList.add('hidden');
+    this.hudLayer.classList.add('hidden');
+    this.titleScreen.classList.remove('hidden');
+  }
+
+  public showPlaying(startAddress: string): void {
+    this.isPlayingActive = true;
+    this.loadingScreen.classList.add('hidden');
+    this.titleScreen.classList.add('hidden');
+    this.pauseScreen.classList.add('hidden');
+    this.resultScreen.classList.add('hidden');
+    this.hudLayer.classList.remove('hidden');
+    this.mapViewMode = 'mini';
+    this.syncMapVisibility();
+    this.syncTouchUiVisibility();
+
+    this.spawnAddrEl.textContent = `現在地：札幌市${startAddress}`;
+    this.spawnBannerEl.classList.remove('hidden');
+    this.spawnBannerEl.style.opacity = '1';
+    this.bannerTimer = 4.2;
+  }
+
+  public showPause(visible: boolean): void {
+    this.isPlayingActive = !visible;
+    this.pauseScreen.classList.toggle('hidden', !visible);
+  }
+
+  private enableTouchMode(): void {
+    if (this.touchModeEnabled) return;
+    this.touchModeEnabled = true;
+    document.body.classList.add('touch-mode');
+    this.syncTouchUiVisibility();
+  }
+
+  private syncTouchUiVisibility(): void {
+    this.touchControlsEl.classList.toggle('hidden', !this.touchModeEnabled);
+    this.touchPauseBtn.classList.toggle('hidden', !this.touchModeEnabled);
+    this.touchMapBtn.classList.toggle('hidden', !this.touchModeEnabled);
+  }
+
+  private setupTouchInputs(handlers: UiHandlers): void {
+    if ('ontouchstart' in window || navigator.maxTouchPoints > 0) {
+      this.enableTouchMode();
+    }
+
+    let joystickTouchId: number | null = null;
+    let lookTouchId: number | null = null;
+    let lastLookX = 0;
+    let lastLookY = 0;
+
+    const resetJoystick = () => {
+      joystickTouchId = null;
+      this.joystickKnobEl.style.transform = 'translate(0px, 0px)';
+      handlers.onTouchMove(0, 0);
+    };
+
+    const updateJoystickFromTouch = (t: Touch) => {
+      const rect = this.joystickZoneEl.getBoundingClientRect();
+      const cx = rect.left + rect.width * 0.5;
+      const cy = rect.top + rect.height * 0.5;
+      const maxR = rect.width * 0.38;
+      let dx = t.clientX - cx;
+      let dy = t.clientY - cy;
+      const d = Math.hypot(dx, dy);
+      if (d > maxR) {
+        dx = (dx / d) * maxR;
+        dy = (dy / d) * maxR;
+      }
+      this.joystickKnobEl.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+      handlers.onTouchMove(dx / maxR, -dy / maxR);
+    };
+
+    this.joystickZoneEl.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        this.enableTouchMode();
+        if (joystickTouchId === null && e.changedTouches.length > 0) {
+          const t = e.changedTouches[0];
+          joystickTouchId = t.identifier;
+          updateJoystickFromTouch(t);
+        }
+      },
+      { passive: false }
+    );
+
+    this.joystickZoneEl.addEventListener(
+      'touchmove',
+      (e) => {
+        e.preventDefault();
+        for (let i = 0; i < e.changedTouches.length; i++) {
+          const t = e.changedTouches[i];
+          if (t.identifier === joystickTouchId) {
+            updateJoystickFromTouch(t);
+            break;
+          }
+        }
+      },
+      { passive: false }
+    );
+
+    const endJoystick = (e: TouchEvent) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === joystickTouchId) {
+          resetJoystick();
+          break;
+        }
+      }
+    };
+    this.joystickZoneEl.addEventListener('touchend', endJoystick);
+    this.joystickZoneEl.addEventListener('touchcancel', endJoystick);
+
+    // アクションボタン群
+    this.touchSprintBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        this.touchSprintBtn.classList.add('active');
+        handlers.onTouchSprintChange(true);
+      },
+      { passive: false }
+    );
+    const stopSprint = (e: TouchEvent) => {
+      e.preventDefault();
+      this.touchSprintBtn.classList.remove('active');
+      handlers.onTouchSprintChange(false);
+    };
+    this.touchSprintBtn.addEventListener('touchend', stopSprint);
+    this.touchSprintBtn.addEventListener('touchcancel', stopSprint);
+
+    this.touchCrouchBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        const active = handlers.onTouchCrouchToggle();
+        this.touchCrouchBtn.classList.toggle('active', active);
+      },
+      { passive: false }
+    );
+
+    this.touchLightBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        handlers.onTouchFlashlightToggle();
+      },
+      { passive: false }
+    );
+
+    this.touchFlashBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        handlers.onTouchFlashStrobe();
+      },
+      { passive: false }
+    );
+
+    this.touchViewBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        handlers.onTouchViewToggle();
+      },
+      { passive: false }
+    );
+
+    this.touchHideBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        handlers.onTouchHideToggle();
+      },
+      { passive: false }
+    );
+
+    // 画面空き領域のドラッグで視点回転（左スティック・ボタンとマルチタッチ両立）
+    window.addEventListener(
+      'touchstart',
+      (e) => {
+        this.enableTouchMode();
+        if (!this.isPlayingActive) return;
+        const target = e.target as HTMLElement | null;
+        if (
+          target?.closest(
+            '#joystick-zone, .touch-btn, #minimap-wrap, #fullmap-wrap, #touch-pause-btn, .screen-overlay'
+          )
+        ) {
+          return;
+        }
+        if (lookTouchId === null && e.changedTouches.length > 0) {
+          const t = e.changedTouches[0];
+          lookTouchId = t.identifier;
+          lastLookX = t.clientX;
+          lastLookY = t.clientY;
+        }
+      },
+      { passive: true }
+    );
+
+    window.addEventListener(
+      'touchmove',
+      (e) => {
+        if (!this.isPlayingActive || lookTouchId === null) return;
+        for (let i = 0; i < e.changedTouches.length; i++) {
+          const t = e.changedTouches[i];
+          if (t.identifier === lookTouchId) {
+            const dx = t.clientX - lastLookX;
+            const dy = t.clientY - lastLookY;
+            lastLookX = t.clientX;
+            lastLookY = t.clientY;
+            handlers.onTouchLook(dx, dy);
+            break;
+          }
+        }
+      },
+      { passive: true }
+    );
+
+    const endLook = (e: TouchEvent) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === lookTouchId) {
+          lookTouchId = null;
+          break;
+        }
+      }
+    };
+    window.addEventListener('touchend', endLook);
+    window.addEventListener('touchcancel', endLook);
+  }
+
+  public triggerScreenFlash(): void {
+    this.flashOverlayAlpha = 0.85;
+    this.flashOverlayEl.style.opacity = '0.85';
+  }
+
+  public showChaseToast(msg: string, tone: 'danger' | 'safe' | 'flash' = 'safe', duration = 2.4): void {
+    this.chaseToastText = msg;
+    this.chaseToastTone = tone;
+    this.chaseToastTimer = duration;
+  }
+
+  public updateHud(
+    dt: number,
+    playerX: number,
+    playerZ: number,
+    playerYaw: number,
+    location: LocationContext,
+    stamina: number,
+    viewMode: string,
+    flashlightOn: boolean,
+    isCrouching: boolean,
+    hidingLabel: string | null,
+    nearbyHideLabel: string | null,
+    nearestChaserDist: number,
+    isChasing: boolean,
+    flashCooldown = 0,
+    adrenalineActive = false,
+    anyChaserSeeing = false,
+    anyChaserStunned = false
+  ): void {
+    if (this.flashOverlayAlpha > 0) {
+      this.flashOverlayAlpha = Math.max(0, this.flashOverlayAlpha - dt * 2.4);
+      this.flashOverlayEl.style.opacity = this.flashOverlayAlpha.toFixed(3);
+    }
+
+    if (this.chaseToastTimer > 0) {
+      this.chaseToastTimer = Math.max(0, this.chaseToastTimer - dt);
+    }
+
+    if (this.bannerTimer > 0) {
+      this.bannerTimer -= dt;
+      if (this.bannerTimer <= 0.8) {
+        this.spawnBannerEl.style.opacity = String(Math.max(0, this.bannerTimer / 0.8));
+      }
+      if (this.bannerTimer <= 0) {
+        this.spawnBannerEl.classList.add('hidden');
+      }
+    }
+
+    // 逃走ステータス＆戦術ヒントバナー更新
+    let statusMsg = '';
+    let statusTone: 'danger' | 'safe' | 'flash' = 'danger';
+    if (this.chaseToastTimer > 0 && this.chaseToastText) {
+      statusMsg = this.chaseToastText;
+      statusTone = this.chaseToastTone;
+    } else if (anyChaserStunned) {
+      statusMsg = '鬼が閃光でひるんでいる！今のうちに距離を取れ';
+      statusTone = 'flash';
+    } else if (isChasing && anyChaserSeeing) {
+      statusMsg = adrenalineActive
+        ? '発見された！アドレナリン発動中 — 角を曲がって視線を切れ！'
+        : '追跡されている！角を曲がるか [Q] 閃光で視線を切れ！';
+      statusTone = 'danger';
+    } else if (isChasing && !anyChaserSeeing) {
+      statusMsg = nearbyHideLabel
+        ? `視線を切った！今なら [E] ${nearbyHideLabel} に隠れられる`
+        : '視線を切った！ライトを消して距離を取れば撒ける';
+      statusTone = 'safe';
+    }
+
+    if (statusMsg) {
+      this.chaseStatusEl.textContent = statusMsg;
+      this.chaseStatusEl.className = `chase-status ${statusTone}`;
+    } else {
+      this.chaseStatusEl.className = 'chase-status hidden';
+    }
+
+    // 1. 左上・現在地パネル更新
+    this.locAddrEl.textContent = `札幌市${location.address}`;
+    this.locSubEl.textContent = `${location.nearestRoad} ／ 最寄: ${location.nearestLandmark}`;
+    this.locGoalEl.textContent = `目標：澄川駅（${location.stationDirectionLabel}へ 約 ${location.stationDist}m）`;
+
+    // 2. 上部中央・方位コンパス更新
+    this.updateCompass(playerX, playerZ, playerYaw);
+
+    // 3. 右上ミニマップ／全体マップ更新
+    if (this.mapDataRef && this.baseMapCanvas) {
+      if (this.mapViewMode === 'mini') {
+        this.drawMiniMap(playerX, playerZ, playerYaw);
+        this.minimapCaptionEl.textContent = `${location.address} [M] 拡大`;
+      } else if (this.mapViewMode === 'full') {
+        this.drawFullMap(playerX, playerZ, playerYaw);
+      }
+    }
+
+    this.staminaFillEl.style.width = `${Math.max(0, Math.min(100, stamina))}%`;
+    this.staminaWrapEl.style.opacity = stamina < 99 ? '1' : '0';
+
+    this.hideFrameEl.classList.toggle('hidden', !hidingLabel);
+    if (hidingLabel) {
+      this.promptEl.textContent = `[E] ${hidingLabel} から出る`;
+      this.promptEl.classList.remove('hidden');
+    } else if (nearbyHideLabel) {
+      this.promptEl.textContent = `[E] ${nearbyHideLabel} に隠れる`;
+      this.promptEl.classList.remove('hidden');
+    } else {
+      this.promptEl.classList.add('hidden');
+    }
+
+    const mapLabel = this.mapViewMode === 'mini' ? 'ミニ' : this.mapViewMode === 'full' ? '全体' : 'OFF';
+    const flashLabel = flashCooldown > 0.2 ? `${Math.ceil(flashCooldown)}s` : '準備完了';
+    const pills = [
+      `<span class="hud-pill">[V] ${viewMode.toUpperCase()}</span>`,
+      `<span class="hud-pill">[F] 懐中電灯: ${flashlightOn ? 'ON' : 'OFF'}</span>`,
+      `<span class="hud-pill ${flashCooldown <= 0.2 ? 'ready' : ''}">[Q] 閃光: ${flashLabel}</span>`,
+      `<span class="hud-pill">[M] 地図: ${mapLabel}</span>`,
+    ];
+    if (isCrouching) pills.push(`<span class="hud-pill">しゃがみ</span>`);
+    if (adrenalineActive) pills.push(`<span class="hud-pill adrenaline">アドレナリン</span>`);
+    this.statusEl.innerHTML = pills.join('');
+
+    // タッチUI状態同期
+    if (this.touchModeEnabled) {
+      this.touchLightBtn.classList.toggle('active', flashlightOn);
+      this.touchViewBtn.textContent = `視点${viewMode.toUpperCase()}`;
+      this.touchCrouchBtn.classList.toggle('active', isCrouching);
+      const flashReady = flashCooldown <= 0.2 && !hidingLabel;
+      this.touchFlashBtn.classList.toggle('ready', flashReady);
+      this.touchFlashBtn.classList.toggle('cooldown', !flashReady);
+      this.touchFlashBtn.textContent = flashCooldown > 0.2 ? `閃光 ${Math.ceil(flashCooldown)}s` : '閃光Q';
+      const canHide = Boolean(hidingLabel || nearbyHideLabel);
+      this.touchHideBtn.classList.toggle('available', canHide);
+      this.touchHideBtn.textContent = hidingLabel ? '外へ出る' : nearbyHideLabel ? '隠れる' : '隠れる';
+    }
+
+    let danger = 0;
+    if (nearestChaserDist < 34) {
+      danger = (1 - nearestChaserDist / 34) * (isChasing ? 0.72 : 0.35);
+    }
+    this.vignetteEl.style.boxShadow = `inset 0 0 130px rgba(175, 10, 22, ${danger.toFixed(3)})`;
+  }
+
+  private updateCompass(playerX: number, playerZ: number, playerYaw: number): void {
+    const heading = -playerYaw; // 0 = 北 (-Z), +PI/2 = 東 (+X)
+    const fovHalf = (Math.PI * 105) / 180; // 表示幅 ±105°
+    const items: string[] = [];
+
+    const cardinals: [string, number][] = [
+      ['北 N', 0],
+      ['北東', Math.PI * 0.25],
+      ['東 E', Math.PI * 0.5],
+      ['南東', Math.PI * 0.75],
+      ['南 S', Math.PI],
+      ['南西', -Math.PI * 0.75],
+      ['西 W', -Math.PI * 0.5],
+      ['北西', -Math.PI * 0.25],
+    ];
+
+    for (const [label, angle] of cardinals) {
+      const rel = normAngle(angle - heading);
+      if (Math.abs(rel) <= fovHalf) {
+        const pct = 50 + (rel / fovHalf) * 50;
+        const isMain = label.length >= 3;
+        items.push(
+          `<span class="compass-mark ${isMain ? 'main' : ''}" style="left:${pct.toFixed(1)}%">${label}</span>`
+        );
+      }
+    }
+
+    if (this.mapDataRef) {
+      const goal = this.mapDataRef.getGoalPosition();
+      const stationBearing = Math.atan2(goal.x - playerX, -(goal.z - playerZ));
+      const relStation = normAngle(stationBearing - heading);
+      const clampedPct = Math.max(4, Math.min(96, 50 + (relStation / fovHalf) * 50));
+      items.push(
+        `<span class="compass-station" style="left:${clampedPct.toFixed(1)}%">[N]澄川駅</span>`
+      );
+    }
+
+    this.compassTrackEl.innerHTML = items.join('');
+  }
+
+  private buildOffscreenBaseMap(mapData: MapData): void {
+    const { minX, maxX, minZ, maxZ } = mapData.bounds;
+    const spanX = maxX - minX; // 1200
+    const spanZ = maxZ - minZ; // 1600
+    const scale = 0.6; // 720 x 960
+    const W = Math.round(spanX * scale);
+    const H = Math.round(spanZ * scale);
+
+    const c = document.createElement('canvas');
+    c.width = W;
+    c.height = H;
+    const ctx = c.getContext('2d')!;
+    const toPx = (x: number, z: number): [number, number] => [(x - minX) * scale, (z - minZ) * scale];
+
+    ctx.fillStyle = '#08101c';
+    ctx.fillRect(0, 0, W, H);
+
+    // 学校敷地
+    ctx.fillStyle = 'rgba(217, 119, 6, 0.28)';
+    for (const sc of mapData.raw.schools ?? []) {
+      if (sc.polygon.length < 3) continue;
+      ctx.beginPath();
+      sc.polygon.forEach(([x, z], idx) => {
+        const [px, py] = toPx(x, z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 公園
+    ctx.fillStyle = 'rgba(28, 92, 62, 0.52)';
+    for (const p of mapData.raw.parks) {
+      if (p.polygon.length < 3) continue;
+      ctx.beginPath();
+      p.polygon.forEach(([x, z], idx) => {
+        const [px, py] = toPx(x, z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 精進川
+    ctx.strokeStyle = '#1d4ed8';
+    ctx.lineWidth = 4;
+    for (const w of mapData.raw.waterways) {
+      ctx.beginPath();
+      w.points.forEach(([x, z], idx) => {
+        const [px, py] = toPx(x, z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
+
+    // 建物フットプリント
+    for (const b of mapData.raw.buildings) {
+      if (b.polygon.length < 3) continue;
+      ctx.fillStyle = b.category === 'commercial' ? '#33445c' : b.category === 'apartments' ? '#253347' : '#182232';
+      ctx.beginPath();
+      b.polygon.forEach(([x, z], idx) => {
+        const [px, py] = toPx(x, z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 道路網
+    for (const r of mapData.raw.roads) {
+      const isMain = r.type === 'primary' || r.type === 'secondary' || r.type === 'tertiary';
+      ctx.strokeStyle = isMain ? '#94a3b8' : 'rgba(148, 163, 184, 0.45)';
+      ctx.lineWidth = isMain ? 4.2 : 1.6;
+      ctx.beginPath();
+      r.points.forEach(([x, z], idx) => {
+        const [px, py] = toPx(x, z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
+
+    // 地下鉄南北線
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = 3.8;
+    for (const line of mapData.raw.subwayLines) {
+      ctx.beginPath();
+      line.points.forEach(([x, z], idx) => {
+        const [px, py] = toPx(x, z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
+
+    // 通り名・エリア名・主要店舗名
+    ctx.font = 'bold 13px sans-serif';
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
+    const seenRoads = new Set<string>();
+    for (const r of mapData.raw.roads) {
+      if (!r.name || seenRoads.has(r.name) || r.points.length < 2) continue;
+      seenRoads.add(r.name);
+      const mid = r.points[Math.floor(r.points.length / 2)];
+      const [px, py] = toPx(mid[0], mid[1]);
+      ctx.fillText(r.name, px + 4, py - 4);
+    }
+
+    ctx.font = 'bold 12px sans-serif';
+    ctx.fillStyle = 'rgba(251, 191, 36, 0.9)';
+    for (const lm of mapData.raw.landmarks) {
+      if (!/セイコー|セブン|マックスバリュ|東光|コープ|純連|ツルハ|図書館|ENEOS|郵便局|病院/.test(lm.name)) {
+        continue;
+      }
+      const [px, py] = toPx(lm.x, lm.z);
+      ctx.fillRect(px - 2, py - 2, 4, 4);
+      ctx.fillText(lm.name.slice(0, 7), px + 5, py + 4);
+    }
+
+    // 学校名ラベル
+    ctx.font = 'bold 12px sans-serif';
+    ctx.fillStyle = '#fdba74';
+    for (const sc of mapData.raw.schools ?? []) {
+      const [px, py] = toPx(sc.cx, sc.cz);
+      ctx.fillText(sc.name.replace('札幌市立', '').slice(0, 8), px - 18, py + 4);
+    }
+
+    // 主要公園名ラベル
+    ctx.font = '11px sans-serif';
+    ctx.fillStyle = 'rgba(134, 239, 172, 0.85)';
+    for (const p of mapData.raw.parks) {
+      if (!p.name || p.polygon.length < 3) continue;
+      if (!/精進川|さくら|トリム|きよすみ|すずらん|天神山緑地/.test(p.name)) continue;
+      const cx = p.polygon.reduce((s, pt) => s + pt[0], 0) / p.polygon.length;
+      const cz = p.polygon.reduce((s, pt) => s + pt[1], 0) / p.polygon.length;
+      const [px, py] = toPx(cx, cz);
+      ctx.fillText(p.name, px - 22, py + 3);
+    }
+
+    ctx.font = 'bold 16px sans-serif';
+    ctx.fillStyle = 'rgba(147, 197, 253, 0.55)';
+    const areaLabels: [string, number, number][] = [
+      ['澄川3条', -85, -120],
+      ['澄川4条', 45, 220],
+      ['澄川5条', 235, 580],
+      ['澄川6条', 490, 420],
+    ];
+    for (const [label, ax, az] of areaLabels) {
+      const [px, py] = toPx(ax, az);
+      ctx.fillText(label, px - 25, py);
+    }
+
+    // 澄川駅マーカー
+    const goal = mapData.getGoalPosition();
+    const [gx, gy] = toPx(goal.x, goal.z);
+    ctx.fillStyle = '#22c55e';
+    ctx.beginPath();
+    ctx.arc(gx, gy, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = '#bbf7d0';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.fillText('澄川駅', gx + 11, gy + 5);
+
+    this.baseMapCanvas = c;
+  }
+
+  private drawMiniMap(playerX: number, playerZ: number, playerYaw: number): void {
+    if (!this.baseMapCanvas || !this.mapDataRef) return;
+    const ctx = this.minimapCanvas.getContext('2d')!;
+    const W = this.minimapCanvas.width;
+    const H = this.minimapCanvas.height;
+    const { minX, minZ } = this.mapDataRef.bounds;
+    const baseScale = 0.6;
+
+    const pxOnBase = (playerX - minX) * baseScale;
+    const pzOnBase = (playerZ - minZ) * baseScale;
+    const cropHalf = 115; // 約 ±190m を表示
+
+    ctx.fillStyle = '#08101c';
+    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(
+      this.baseMapCanvas,
+      pxOnBase - cropHalf,
+      pzOnBase - cropHalf,
+      cropHalf * 2,
+      cropHalf * 2,
+      0,
+      0,
+      W,
+      H
+    );
+
+    // 澄川駅方向ガイド点線
+    const goal = this.mapDataRef.getGoalPosition();
+    const gx = W * 0.5 + ((goal.x - playerX) * baseScale * W) / (cropHalf * 2);
+    const gy = H * 0.5 + ((goal.z - playerZ) * baseScale * H) / (cropHalf * 2);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.55)';
+    ctx.setLineDash([4, 4]);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(W * 0.5, H * 0.5);
+    ctx.lineTo(gx, gy);
+    ctx.stroke();
+    ctx.restore();
+
+    // プレイヤー視界扇形 & 現在地ドット
+    this.drawPlayerMarker(ctx, W * 0.5, H * 0.5, playerYaw);
+  }
+
+  private drawFullMap(playerX: number, playerZ: number, playerYaw: number): void {
+    if (!this.baseMapCanvas || !this.mapDataRef) return;
+    const ctx = this.fullmapCanvas.getContext('2d')!;
+    const W = this.fullmapCanvas.width;
+    const H = this.fullmapCanvas.height;
+    const { minX, maxX, minZ, maxZ } = this.mapDataRef.bounds;
+
+    ctx.drawImage(this.baseMapCanvas, 0, 0, W, H);
+    const px = ((playerX - minX) / (maxX - minX)) * W;
+    const py = ((playerZ - minZ) / (maxZ - minZ)) * H;
+    this.drawPlayerMarker(ctx, px, py, playerYaw);
+  }
+
+  private drawPlayerMarker(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    cy: number,
+    playerYaw: number
+  ): void {
+    // 視界方向：forward = (-sin(yaw), -cos(yaw))
+    const canvasAngle = Math.atan2(-Math.cos(playerYaw), -Math.sin(playerYaw));
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.3)';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, 24, canvasAngle - 0.48, canvasAngle + 0.48);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
+
+  public showResult(result: GameResult, mapData: MapData): void {
+    this.isPlayingActive = false;
+    this.hudLayer.classList.add('hidden');
+    this.pauseScreen.classList.add('hidden');
+    this.resultScreen.classList.remove('hidden');
+
+    if (result.outcome === 'escaped') {
+      this.resultTitleEl.textContent = '澄川駅 到達 ― ESCAPED!';
+      this.resultTitleEl.className = 'result-title escaped';
+      this.resultSubEl.textContent = 'あなたは真冬の澄川を駆け抜け、地下鉄澄川駅へ逃げ切りました。';
+    } else {
+      this.resultTitleEl.textContent = '捕獲 ― GAME OVER';
+      this.resultTitleEl.className = 'result-title caught';
+      this.resultSubEl.textContent = '澄川の雪闇の中で「それ」に追いつかれてしまった……。';
+    }
+
+    const mins = Math.floor(result.elapsedSec / 60);
+    const secs = (result.elapsedSec % 60).toFixed(1).padStart(4, '0');
+
+    this.resultStatsEl.innerHTML = `
+      <div>難易度：<strong>${DIFFICULTY_CONFIG[result.difficulty].label}</strong></div>
+      <div>タイム：<strong>${mins}:${secs}</strong></div>
+      <div>スタート地点：<strong>札幌市${result.startAddress}</strong></div>
+      <div>遭遇回数：<strong>${result.encounters} 回</strong> ／ 隠れた回数：<strong>${result.hides} 回</strong></div>
+    `;
+
+    this.drawResultTrailMap(result, mapData);
+  }
+
+  private drawResultTrailMap(result: GameResult, mapData: MapData): void {
+    const ctx = this.resultCanvas.getContext('2d')!;
+    const W = this.resultCanvas.width;
+    const H = this.resultCanvas.height;
+    const { minX, maxX, minZ, maxZ } = mapData.bounds;
+    const spanX = maxX - minX;
+    const spanZ = maxZ - minZ;
+
+    const toPx = (x: number, z: number): [number, number] => [
+      ((x - minX) / spanX) * W,
+      ((z - minZ) / spanZ) * H,
+    ];
+
+    ctx.fillStyle = '#070d18';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.strokeStyle = 'rgba(130, 160, 200, 0.28)';
+    for (const r of mapData.raw.roads) {
+      ctx.lineWidth = r.type === 'primary' || r.type === 'secondary' ? 1.8 : 0.8;
+      ctx.beginPath();
+      r.points.forEach(([x, z], idx) => {
+        const [px, py] = toPx(x, z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+    ctx.lineWidth = 2.5;
+    for (const line of mapData.raw.subwayLines) {
+      ctx.beginPath();
+      line.points.forEach(([x, z], idx) => {
+        const [px, py] = toPx(x, z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
+
+    const [s5x, s5y] = toPx(240, 620);
+    ctx.fillStyle = 'rgba(180, 205, 235, 0.45)';
+    ctx.font = 'bold 12px sans-serif';
+    ctx.fillText('澄川5条エリア', s5x - 36, s5y);
+
+    ctx.strokeStyle = 'rgba(248, 113, 113, 0.72)';
+    ctx.lineWidth = 1.6;
+    for (const trail of result.chaserTrails) {
+      if (trail.length < 2) continue;
+      ctx.beginPath();
+      trail.forEach((pt, idx) => {
+        const [px, py] = toPx(pt.x, pt.z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
+
+    if (result.playerTrail.length >= 2) {
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      result.playerTrail.forEach((pt, idx) => {
+        const [px, py] = toPx(pt.x, pt.z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+
+      const [sx, sy] = toPx(result.playerTrail[0].x, result.playerTrail[0].z);
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const goal = mapData.getGoalPosition();
+    const [gx, gy] = toPx(goal.x, goal.z);
+    ctx.fillStyle = '#34d399';
+    ctx.beginPath();
+    ctx.arc(gx, gy, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function normAngle(a: number): number {
+  let v = a;
+  while (v > Math.PI) v -= Math.PI * 2;
+  while (v < -Math.PI) v += Math.PI * 2;
+  return v;
+}

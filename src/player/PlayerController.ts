@@ -1,0 +1,621 @@
+import * as THREE from 'three';
+import type { CollisionSystem } from '../physics/CollisionSystem';
+import type { HidingSpotData } from '../types/map';
+import type { MapData } from '../world/MapData';
+
+export type ViewMode = 'fps' | 'tps';
+
+export interface PlayerCallbacks {
+  onFootstep?: (isSprinting: boolean, isCrouching: boolean) => void;
+  onFlashlightToggle?: (on: boolean) => void;
+  onFlashStrobe?: () => void;
+  onEnterHide?: (spot: HidingSpotData) => void;
+  onExitHide?: () => void;
+  onViewModeChange?: (mode: ViewMode) => void;
+}
+
+export class PlayerController {
+  public x = 0;
+  public y = 0;
+  public z = 0;
+  public yaw = 0;
+  public pitch = 0;
+  public stamina = 100;
+  public isCrouching = false;
+  public isSprinting = false;
+  public flashlightOn = true;
+  public viewMode: ViewMode = 'fps';
+  public hidingSpot: HidingSpotData | null = null;
+  public noiseLevel = 0;
+  public speed = 0;
+  public adrenalineTimer = 0;
+  public flashCooldown = 0;
+  public readonly flashMaxCooldown = 25;
+
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly mapData: MapData;
+  private readonly collision: CollisionSystem;
+  private readonly hidingSpots: HidingSpotData[];
+  private readonly callbacks: PlayerCallbacks;
+
+  private readonly keys = new Set<string>();
+  private readonly playerGroup: THREE.Group;
+  private readonly leftArm: THREE.Group;
+  private readonly rightArm: THREE.Group;
+  private readonly leftLeg: THREE.Group;
+  private readonly rightLeg: THREE.Group;
+  private readonly spotLight: THREE.SpotLight;
+  private readonly spotTarget: THREE.Object3D;
+  private readonly beamCone: THREE.Mesh;
+  private readonly breathPuff: THREE.Mesh;
+
+  private pointerLocked = false;
+  private exhausted = false;
+  private bobPhase = 0;
+  private lastStepCycle = 0;
+  private hideBaseYaw = 0;
+  private walkAnimTime = 0;
+  private flickerTimer = 0;
+  private breathTimer = 0;
+  private flashBurstTimer = 0;
+  private virtualMoveX = 0;
+  private virtualMoveY = 0;
+  private touchSprintActive = false;
+  private touchCrouchActive = false;
+
+  constructor(
+    camera: THREE.PerspectiveCamera,
+    scene: THREE.Scene,
+    mapData: MapData,
+    collision: CollisionSystem,
+    hidingSpots: HidingSpotData[],
+    callbacks: PlayerCallbacks = {}
+  ) {
+    this.camera = camera;
+    this.mapData = mapData;
+    this.collision = collision;
+    this.hidingSpots = hidingSpots;
+    this.callbacks = callbacks;
+
+    this.camera.rotation.order = 'YXZ';
+
+    // 懐中電灯（SpotLight + 柔らかなボリューメトリック光錐）
+    this.spotLight = new THREE.SpotLight(0xfff4de, 78, 66, Math.PI / 5.0, 0.58, 1.35);
+    this.spotLight.castShadow = true;
+    this.spotLight.shadow.mapSize.set(1024, 1024);
+    this.spotLight.shadow.camera.near = 0.4;
+    this.spotLight.shadow.camera.far = 62;
+    this.spotTarget = new THREE.Object3D();
+    scene.add(this.spotLight, this.spotTarget);
+    this.spotLight.target = this.spotTarget;
+
+    const coneGeo = new THREE.ConeGeometry(1.75, 7.6, 24, 1, true);
+    coneGeo.translate(0, -3.8, 0);
+    coneGeo.rotateX(-Math.PI / 2); // Mesh.lookAt() は +Z をターゲットへ向けるため -PI/2 で底面を +Z 側へ配置
+    const coneMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+      uniforms: {
+        uColor: { value: new THREE.Color(0xfff1d0) },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+        void main() {
+          vUv = uv;
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vViewPos = -mvPos.xyz;
+          vNormalView = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+        void main() {
+          float edge = pow(abs(dot(normalize(vNormalView), normalize(vViewPos))), 2.2);
+          float axial = smoothstep(0.0, 0.25, 1.0 - vUv.y) * smoothstep(0.0, 0.85, vUv.y);
+          float alpha = edge * axial * 0.075;
+          gl_FragColor = vec4(uColor, alpha);
+        }
+      `,
+    });
+    this.beamCone = new THREE.Mesh(coneGeo, coneMat);
+    scene.add(this.beamCone);
+
+    // 寒い真冬の白い息（TPS 時のみ口元からふわっと出るソフト表現。FPS 視点中央を塞がない）
+    const breathGeo = new THREE.SphereGeometry(0.11, 12, 8);
+    const breathMat = new THREE.MeshBasicMaterial({
+      color: 0xdce8f8,
+      transparent: true,
+      opacity: 0.0,
+      depthWrite: false,
+    });
+    this.breathPuff = new THREE.Mesh(breathGeo, breathMat);
+    scene.add(this.breathPuff);
+
+    // 滑らかな人体シルエット TPS プレイヤーモデル（ダウンジャケット＋フード＋ニット帽＋マフラー＋ブーツ）
+    this.playerGroup = new THREE.Group();
+    const jacketMat = new THREE.MeshStandardMaterial({ color: 0x2f4966, roughness: 0.62 });
+    const stripeMat = new THREE.MeshStandardMaterial({
+      color: 0xd8e4f2,
+      emissive: new THREE.Color(0x283848),
+      roughness: 0.3,
+    });
+    const pantsMat = new THREE.MeshStandardMaterial({ color: 0x1e2530, roughness: 0.8 });
+    const bootMat = new THREE.MeshStandardMaterial({ color: 0x2e231c, roughness: 0.72 });
+    const gloveMat = new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.85 });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9b39c, roughness: 0.65 });
+    const hatMat = new THREE.MeshStandardMaterial({ color: 0x993038, roughness: 0.88 });
+    const scarfMat = new THREE.MeshStandardMaterial({ color: 0xcfd9e6, roughness: 0.9 });
+
+    // キルティングダウン胴体
+    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 0.42, 8, 14), jacketMat);
+    torso.scale.set(1.15, 1.0, 0.78);
+    torso.position.y = 1.15;
+    torso.castShadow = true;
+    this.playerGroup.add(torso);
+
+    // 胸〜背中の反射パイピング
+    const stripe = new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.255, 0.055, 14), stripeMat);
+    stripe.scale.set(1.02, 1, 0.72);
+    stripe.position.y = 1.24;
+    this.playerGroup.add(stripe);
+
+    // 襟＆背中に垂れるマフラー
+    const scarfRing = new THREE.Mesh(new THREE.TorusGeometry(0.145, 0.05, 8, 14), scarfMat);
+    scarfRing.rotation.x = Math.PI / 2;
+    scarfRing.position.y = 1.5;
+    const scarfTail = new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.26, 4, 8), scarfMat);
+    scarfTail.rotation.x = 0.22;
+    scarfTail.position.set(0.07, 1.34, 0.17);
+    this.playerGroup.add(scarfRing, scarfTail);
+
+    // 頭部＆折り返し付きニット帽＋ポンポン
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.148, 16, 12), skinMat);
+    head.position.y = 1.67;
+    head.castShadow = true;
+    this.playerGroup.add(head);
+
+    const beanie = new THREE.Mesh(
+      new THREE.SphereGeometry(0.158, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.62),
+      hatMat
+    );
+    beanie.position.y = 1.69;
+    const hatRim = new THREE.Mesh(new THREE.TorusGeometry(0.145, 0.032, 8, 16), hatMat);
+    hatRim.rotation.x = Math.PI / 2;
+    hatRim.position.y = 1.7;
+    const pom = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 8), scarfMat);
+    pom.position.set(0, 1.86, 0.03);
+    this.playerGroup.add(beanie, hatRim, pom);
+
+    // 腕＋手袋
+    this.leftArm = new THREE.Group();
+    this.leftArm.position.set(-0.29, 1.43, 0);
+    const lArmMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.42, 6, 10), jacketMat);
+    lArmMesh.position.y = -0.24;
+    lArmMesh.castShadow = true;
+    const lGlove = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), gloveMat);
+    lGlove.position.y = -0.5;
+    this.leftArm.add(lArmMesh, lGlove);
+    this.playerGroup.add(this.leftArm);
+
+    this.rightArm = new THREE.Group();
+    this.rightArm.position.set(0.29, 1.43, 0);
+    const rArmMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.42, 6, 10), jacketMat);
+    rArmMesh.position.y = -0.24;
+    rArmMesh.castShadow = true;
+    const rGlove = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), gloveMat);
+    rGlove.position.y = -0.5;
+    const torch = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.028, 0.035, 0.22, 10),
+      new THREE.MeshStandardMaterial({ color: 0x22262d, metalness: 0.7 })
+    );
+    torch.rotation.x = Math.PI / 2;
+    torch.position.set(0, -0.52, -0.1);
+    this.rightArm.add(rArmMesh, rGlove, torch);
+    this.playerGroup.add(this.rightArm);
+
+    // 脚＋防寒ブーツ
+    this.leftLeg = new THREE.Group();
+    this.leftLeg.position.set(-0.125, 0.82, 0);
+    const lLegMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.082, 0.56, 6, 10), pantsMat);
+    lLegMesh.position.y = -0.34;
+    lLegMesh.castShadow = true;
+    const lBoot = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.14, 0.24), bootMat);
+    lBoot.position.set(0, -0.74, -0.03);
+    this.leftLeg.add(lLegMesh, lBoot);
+    this.playerGroup.add(this.leftLeg);
+
+    this.rightLeg = new THREE.Group();
+    this.rightLeg.position.set(0.125, 0.82, 0);
+    const rLegMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.082, 0.56, 6, 10), pantsMat);
+    rLegMesh.position.y = -0.34;
+    rLegMesh.castShadow = true;
+    const rBoot = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.14, 0.24), bootMat);
+    rBoot.position.set(0, -0.74, -0.03);
+    this.rightLeg.add(rLegMesh, rBoot);
+    this.playerGroup.add(this.rightLeg);
+
+    this.playerGroup.visible = false;
+    scene.add(this.playerGroup);
+  }
+
+  public spawn(x: number, z: number, facingYaw: number): void {
+    this.x = x;
+    this.z = z;
+    this.y = this.mapData.getElevation(x, z);
+    this.yaw = facingYaw;
+    this.pitch = 0;
+    this.stamina = 100;
+    this.exhausted = false;
+    this.isCrouching = false;
+    this.isSprinting = false;
+    this.flashlightOn = true;
+    this.hidingSpot = null;
+    this.noiseLevel = 0;
+    this.speed = 0;
+    this.adrenalineTimer = 0;
+    this.flashCooldown = 0;
+    this.flashBurstTimer = 0;
+    this.virtualMoveX = 0;
+    this.virtualMoveY = 0;
+    this.touchSprintActive = false;
+    this.touchCrouchActive = false;
+    this.keys.clear();
+    this.syncVisuals(999, false, 0.016);
+  }
+
+  public setPointerLocked(locked: boolean): void {
+    this.pointerLocked = locked;
+    if (!locked) this.keys.clear();
+  }
+
+  public setVirtualMove(x: number, y: number): void {
+    this.virtualMoveX = Math.max(-1, Math.min(1, x));
+    this.virtualMoveY = Math.max(-1, Math.min(1, y));
+  }
+
+  public setTouchSprint(active: boolean): void {
+    this.touchSprintActive = active;
+  }
+
+  public toggleTouchCrouch(): boolean {
+    this.touchCrouchActive = !this.touchCrouchActive;
+    return this.touchCrouchActive;
+  }
+
+  public toggleFlashlight(): void {
+    if (!this.hidingSpot) {
+      this.flashlightOn = !this.flashlightOn;
+      this.callbacks.onFlashlightToggle?.(this.flashlightOn);
+    }
+  }
+
+  public toggleViewMode(): void {
+    if (!this.hidingSpot) {
+      this.viewMode = this.viewMode === 'fps' ? 'tps' : 'fps';
+      this.callbacks.onViewModeChange?.(this.viewMode);
+    }
+  }
+
+  public triggerAdrenaline(durationSec = 2.0): void {
+    this.adrenalineTimer = Math.max(this.adrenalineTimer, durationSec);
+    this.exhausted = false;
+  }
+
+  public triggerFlashStrobe(): boolean {
+    if (this.hidingSpot || this.flashCooldown > 0) return false;
+    this.flashCooldown = this.flashMaxCooldown;
+    this.flashBurstTimer = 0.42;
+    this.flashlightOn = true;
+    this.callbacks.onFlashStrobe?.();
+    return true;
+  }
+
+  public applyLookDelta(dx: number, dy: number): void {
+    const sens = 0.0042;
+    this.yaw -= dx * sens;
+    this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch - dy * sens));
+    if (this.hidingSpot) {
+      const diff = normalizeAngle(this.yaw - this.hideBaseYaw);
+      const clamped = Math.max(-0.78, Math.min(0.78, diff));
+      this.yaw = this.hideBaseYaw + clamped;
+      this.pitch = Math.max(-0.55, Math.min(0.55, this.pitch));
+    }
+  }
+
+  public handleKeyDown(code: string): void {
+    this.keys.add(code);
+    if (code === 'KeyF') {
+      this.toggleFlashlight();
+    } else if (code === 'KeyV') {
+      this.toggleViewMode();
+    } else if (code === 'KeyE') {
+      this.toggleHide();
+    } else if (code === 'KeyQ') {
+      this.triggerFlashStrobe();
+    }
+  }
+
+  public handleKeyUp(code: string): void {
+    this.keys.delete(code);
+  }
+
+  public handleMouseMove(movementX: number, movementY: number, force = false): void {
+    if (!this.pointerLocked && !force) return;
+    const sens = 0.0022;
+    this.yaw -= movementX * sens;
+    this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch - movementY * sens));
+
+    if (this.hidingSpot) {
+      const diff = normalizeAngle(this.yaw - this.hideBaseYaw);
+      const clamped = Math.max(-0.78, Math.min(0.78, diff));
+      this.yaw = this.hideBaseYaw + clamped;
+      this.pitch = Math.max(-0.55, Math.min(0.55, this.pitch));
+    }
+  }
+
+  public getNearestHidingSpot(maxDist = 3.0): HidingSpotData | null {
+    let best: HidingSpotData | null = null;
+    let bestDist = maxDist;
+    for (const spot of this.hidingSpots) {
+      const d = Math.hypot(spot.x - this.x, spot.z - this.z);
+      if (d < bestDist) {
+        bestDist = d;
+        best = spot;
+      }
+    }
+    return best;
+  }
+
+  public toggleHide(): void {
+    if (this.hidingSpot) {
+      const spot = this.hidingSpot;
+      this.hidingSpot = null;
+      const outX = spot.x + Math.sin(spot.yaw) * 1.4;
+      const outZ = spot.z + Math.cos(spot.yaw) * 1.4;
+      const resolved = this.collision.resolveMovement(this.x, this.z, outX, outZ, 0.42);
+      this.x = resolved.x;
+      this.z = resolved.z;
+      this.y = this.mapData.getElevation(this.x, this.z);
+      this.callbacks.onExitHide?.();
+      return;
+    }
+
+    const spot = this.getNearestHidingSpot(3.0);
+    if (!spot) return;
+    this.hidingSpot = spot;
+    this.flashlightOn = false;
+    this.isSprinting = false;
+    const roadDirX = Math.sin(spot.yaw);
+    const roadDirZ = Math.cos(spot.yaw);
+    this.hideBaseYaw = Math.atan2(-roadDirX, -roadDirZ);
+    this.yaw = this.hideBaseYaw;
+    this.pitch = 0;
+    this.callbacks.onEnterHide?.(spot);
+  }
+
+  public update(dt: number, nearestChaserDist: number, flickerOnNear: boolean): void {
+    if (this.adrenalineTimer > 0) this.adrenalineTimer = Math.max(0, this.adrenalineTimer - dt);
+    if (this.flashCooldown > 0) this.flashCooldown = Math.max(0, this.flashCooldown - dt);
+    if (this.flashBurstTimer > 0) this.flashBurstTimer = Math.max(0, this.flashBurstTimer - dt);
+
+    if (this.hidingSpot) {
+      this.speed = 0;
+      this.noiseLevel = 0.02;
+      this.stamina = Math.min(100, this.stamina + 26 * dt);
+      this.syncVisuals(nearestChaserDist, flickerOnNear, dt);
+      return;
+    }
+
+    const crouchPressed =
+      this.keys.has('ControlLeft') ||
+      this.keys.has('ControlRight') ||
+      this.keys.has('KeyC') ||
+      this.touchCrouchActive;
+    this.isCrouching = crouchPressed;
+
+    let moveForward = this.virtualMoveY;
+    let moveRight = this.virtualMoveX;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) moveForward += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) moveForward -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) moveRight += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) moveRight -= 1;
+
+    moveForward = Math.max(-1, Math.min(1, moveForward));
+    moveRight = Math.max(-1, Math.min(1, moveRight));
+
+    const inputMag = Math.min(1, Math.hypot(moveForward, moveRight));
+    const moving = inputMag > 0.08;
+    const wantSprint =
+      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprintActive) &&
+      !this.isCrouching &&
+      inputMag > 0.25;
+
+    if (wantSprint && !this.exhausted && this.stamina > 0) {
+      this.isSprinting = true;
+      if (this.adrenalineTimer <= 0) {
+        this.stamina = Math.max(0, this.stamina - 16 * dt);
+        if (this.stamina <= 0.1) {
+          this.exhausted = true;
+          this.isSprinting = false;
+        }
+      }
+    } else {
+      this.isSprinting = false;
+      this.stamina = Math.min(100, this.stamina + (this.exhausted ? 20 : 24) * dt);
+      if (this.exhausted && this.stamina >= 18) {
+        this.exhausted = false;
+      }
+    }
+
+    if (moving) {
+      const fx = -Math.sin(this.yaw);
+      const fz = -Math.cos(this.yaw);
+      const rx = Math.cos(this.yaw);
+      const rz = -Math.sin(this.yaw);
+
+      let dx = fx * moveForward + rx * moveRight;
+      let dz = fz * moveForward + rz * moveRight;
+      const len = Math.hypot(dx, dz) || 1;
+      dx /= len;
+      dz /= len;
+
+      let baseSpeed = (this.isCrouching ? 2.3 : this.isSprinting ? 7.6 : 4.4) * inputMag;
+      if (this.adrenalineTimer > 0 && !this.isCrouching) {
+        baseSpeed *= 1.07;
+      }
+
+      const normal = this.mapData.getSlopeNormal(this.x, this.z);
+      const uphillDot = -(dx * normal.nx + dz * normal.nz);
+      const slopeFactor = Math.max(0.84, Math.min(1.08, 1 - uphillDot * 0.45));
+      baseSpeed *= slopeFactor;
+
+      const targetX = this.x + dx * baseSpeed * dt;
+      const targetZ = this.z + dz * baseSpeed * dt;
+      const resolved = this.collision.resolveMovement(this.x, this.z, targetX, targetZ, 0.42);
+
+      this.speed = Math.hypot(resolved.x - this.x, resolved.z - this.z) / Math.max(dt, 1e-4);
+      this.x = resolved.x;
+      this.z = resolved.z;
+      this.y = this.mapData.getElevation(this.x, this.z);
+
+      this.noiseLevel = this.isCrouching ? 0.15 : this.isSprinting ? 1.0 : 0.45;
+
+      const stepRate = this.isSprinting ? 13.5 : this.isCrouching ? 5.5 : 8.5;
+      this.bobPhase += dt * stepRate;
+      this.walkAnimTime += dt * stepRate;
+      const cycle = Math.floor(this.bobPhase / Math.PI);
+      if (cycle !== this.lastStepCycle && this.speed > 0.8) {
+        this.lastStepCycle = cycle;
+        this.callbacks.onFootstep?.(this.isSprinting, this.isCrouching);
+      }
+    } else {
+      this.speed = 0;
+      this.noiseLevel = 0.05;
+    }
+
+    this.syncVisuals(nearestChaserDist, flickerOnNear, dt);
+  }
+
+  private syncVisuals(nearestChaserDist: number, flickerOnNear = false, dt = 0.016): void {
+    const forwardX = -Math.sin(this.yaw) * Math.cos(this.pitch);
+    const forwardY = Math.sin(this.pitch);
+    const forwardZ = -Math.cos(this.yaw) * Math.cos(this.pitch);
+
+    if (this.hidingSpot) {
+      this.playerGroup.visible = false;
+      this.camera.position.set(this.hidingSpot.x, this.hidingSpot.y + 1.15, this.hidingSpot.z);
+      this.camera.rotation.set(this.pitch, this.yaw, 0);
+      this.camera.fov = 68;
+      this.camera.updateProjectionMatrix();
+    } else if (this.viewMode === 'fps') {
+      this.playerGroup.visible = false;
+      const eyeH = this.isCrouching ? 1.02 : 1.65;
+      const bobY = this.speed > 0.5 ? Math.sin(this.bobPhase * 2) * (this.isSprinting ? 0.055 : 0.03) : 0;
+      this.camera.position.set(this.x, this.y + eyeH + bobY, this.z);
+      this.camera.rotation.set(this.pitch, this.yaw, 0);
+
+      const targetFov = this.isSprinting ? 78 : 71;
+      if (Math.abs(this.camera.fov - targetFov) > 0.1) {
+        this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 8);
+        this.camera.updateProjectionMatrix();
+      }
+    } else {
+      this.playerGroup.visible = true;
+      this.playerGroup.position.set(this.x, this.y, this.z);
+      this.playerGroup.rotation.y = this.yaw;
+      this.playerGroup.scale.y = this.isCrouching ? 0.72 : 1.0;
+
+      const swing = this.speed > 0.5 ? Math.sin(this.walkAnimTime) * (this.isSprinting ? 0.85 : 0.48) : 0;
+      this.leftLeg.rotation.x = swing;
+      this.rightLeg.rotation.x = -swing;
+      this.leftArm.rotation.x = -swing * 0.8;
+      this.rightArm.rotation.x = this.flashlightOn ? 0.95 + this.pitch * 0.5 : swing * 0.8;
+
+      const pivotX = this.x;
+      const pivotY = this.y + (this.isCrouching ? 1.05 : 1.52);
+      const pivotZ = this.z;
+
+      const camDirX = Math.sin(this.yaw) * Math.cos(this.pitch);
+      const camDirY = -Math.sin(this.pitch) + 0.16;
+      const camDirZ = Math.cos(this.yaw) * Math.cos(this.pitch);
+      const dirLen = Math.hypot(camDirX, camDirY, camDirZ) || 1;
+      const ndx = camDirX / dirLen;
+      const ndy = camDirY / dirLen;
+      const ndz = camDirZ / dirLen;
+
+      const hitDist = this.collision.raycastDistance(pivotX, pivotY, pivotZ, ndx, ndy, ndz, 3.35);
+      const dist = Math.max(0.65, hitDist - 0.28);
+
+      this.camera.position.set(pivotX + ndx * dist, pivotY + ndy * dist, pivotZ + ndz * dist);
+      this.camera.lookAt(pivotX + forwardX * 4, pivotY + forwardY * 2, pivotZ + forwardZ * 4);
+      if (Math.abs(this.camera.fov - 72) > 0.1) {
+        this.camera.fov += (72 - this.camera.fov) * Math.min(1, dt * 8);
+        this.camera.updateProjectionMatrix();
+      }
+    }
+
+    // 白い息演出（TPS 視点時のみ表示して FPS 中央視界を遮らない）
+    this.breathTimer = (this.breathTimer + dt * (this.isSprinting ? 1.6 : 0.7)) % 1;
+    const bMat = this.breathPuff.material as THREE.MeshBasicMaterial;
+    if (this.viewMode === 'tps' && this.breathTimer < 0.55 && !this.hidingSpot) {
+      this.breathPuff.visible = true;
+      const p = this.breathTimer / 0.55;
+      bMat.opacity = Math.sin(p * Math.PI) * 0.14;
+      this.breathPuff.scale.setScalar(0.55 + p * 1.15);
+      this.breathPuff.position.set(
+        this.x + forwardX * (0.28 + p * 0.5),
+        this.y + (this.isCrouching ? 0.95 : 1.56) + p * 0.25,
+        this.z + forwardZ * (0.28 + p * 0.5)
+      );
+    } else {
+      this.breathPuff.visible = false;
+      bMat.opacity = 0;
+    }
+
+    let lightIntensity = this.flashlightOn && !this.hidingSpot ? 78 : 0;
+    if (this.flashBurstTimer > 0 && !this.hidingSpot) {
+      lightIntensity = Math.max(lightIntensity, 78 + (this.flashBurstTimer / 0.42) * 202);
+    }
+    if (lightIntensity > 0 && flickerOnNear && nearestChaserDist < 22) {
+      this.flickerTimer += dt * 32;
+      if (Math.sin(this.flickerTimer) + Math.sin(this.flickerTimer * 2.7) > 1.05) {
+        lightIntensity *= 0.12;
+      }
+    }
+
+    const lightOriginX = this.x + (this.viewMode === 'tps' ? Math.cos(this.yaw) * 0.28 : 0);
+    const lightOriginY = this.y + (this.isCrouching ? 0.95 : 1.48);
+    const lightOriginZ = this.z + (this.viewMode === 'tps' ? -Math.sin(this.yaw) * 0.28 : 0);
+
+    this.spotLight.intensity = lightIntensity;
+    this.spotLight.position.set(lightOriginX, lightOriginY, lightOriginZ);
+    this.spotTarget.position.set(
+      lightOriginX + forwardX * 12,
+      lightOriginY + forwardY * 12,
+      lightOriginZ + forwardZ * 12
+    );
+
+    this.beamCone.visible = lightIntensity > 10;
+    this.beamCone.position.set(
+      lightOriginX + forwardX * 0.45,
+      lightOriginY + forwardY * 0.45,
+      lightOriginZ + forwardZ * 0.45
+    );
+    this.beamCone.lookAt(this.spotTarget.position);
+  }
+}
+
+function normalizeAngle(a: number): number {
+  let v = a;
+  while (v > Math.PI) v -= Math.PI * 2;
+  while (v < -Math.PI) v += Math.PI * 2;
+  return v;
+}

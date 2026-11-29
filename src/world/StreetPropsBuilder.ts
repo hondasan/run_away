@@ -1,0 +1,1068 @@
+import * as THREE from 'three';
+import type { NavGraph } from '../ai/NavGraph';
+import type { HidingSpotData, HidingSpotKind } from '../types/map';
+import type { MapData } from './MapData';
+import type { TextureFactory } from './TextureFactory';
+
+export interface StreetPropsController {
+  hidingSpots: HidingSpotData[];
+  updateLights(playerX: number, playerY: number, playerZ: number): void;
+  updateAnimatedProps(elapsedSec: number): void;
+}
+
+interface StreetLightPos {
+  x: number;
+  y: number;
+  z: number;
+  isMain: boolean;
+}
+
+export function buildStreetProps(
+  scene: THREE.Scene,
+  mapData: MapData,
+  navGraph: NavGraph,
+  textures: TextureFactory
+): StreetPropsController {
+  const goal = mapData.getGoalPosition();
+  const { minX, maxX, minZ, maxZ } = mapData.bounds;
+  const inSafeBounds = (x: number, z: number, pad = 22) =>
+    x >= minX + pad && x <= maxX - pad && z >= minZ + pad && z <= maxZ - pad;
+
+  const streetLights: StreetLightPos[] = [];
+  const hidingSpots: HidingSpotData[] = [];
+
+  // 1. 街灯（ポール＋アーム＋発光ヘッド＋ソフトハロー＋8基の動的PointLightプール）
+  const lightPositions: { x: number; y: number; z: number; yaw: number; isMain: boolean }[] = [];
+  const placedLightCells = new Set<string>();
+
+  for (const road of mapData.raw.roads) {
+    if (road.type === 'footway') continue;
+    const isMain = road.type === 'primary' || road.type === 'secondary';
+    const spacing = isMain ? 34 : 44;
+
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const [ax, az] = road.points[i];
+      const [bx, bz] = road.points[i + 1];
+      const segLen = Math.hypot(bx - ax, bz - az);
+      if (segLen < 8) continue;
+      const steps = Math.max(1, Math.floor(segLen / spacing));
+      const yaw = Math.atan2(bx - ax, bz - az);
+      const nx = -(bz - az) / segLen;
+      const nz = (bx - ax) / segLen;
+
+      for (let s = 0; s < steps; s++) {
+        const t = (s + 0.5) / steps;
+        const side = (i + s) % 2 === 0 ? 1 : -1;
+        const px = ax + (bx - ax) * t + nx * (road.width * 0.5 + 0.85) * side;
+        const pz = az + (bz - az) * t + nz * (road.width * 0.5 + 0.85) * side;
+        if (!inSafeBounds(px, pz, 24)) continue;
+
+        const cellKey = `${Math.round(px / 28)},${Math.round(pz / 28)}`;
+        if (placedLightCells.has(cellKey)) continue;
+        placedLightCells.add(cellKey);
+
+        const py = mapData.getElevation(px, pz);
+        lightPositions.push({ x: px, y: py, z: pz, yaw, isMain });
+        streetLights.push({ x: px, y: py + 5.65, z: pz, isMain });
+        if (lightPositions.length >= 380) break;
+      }
+      if (lightPositions.length >= 380) break;
+    }
+    if (lightPositions.length >= 380) break;
+  }
+
+  if (lightPositions.length > 0) {
+    const poleGeo = new THREE.CylinderGeometry(0.075, 0.11, 5.9, 6);
+    const poleMat = new THREE.MeshStandardMaterial({ color: 0x353d49, roughness: 0.65, metalness: 0.4 });
+    const poleInst = new THREE.InstancedMesh(poleGeo, poleMat, lightPositions.length);
+
+    const lampGeo = new THREE.BoxGeometry(0.75, 0.16, 0.36);
+    const lampMat = new THREE.MeshBasicMaterial({ color: 0xffe8bf });
+    const lampInst = new THREE.InstancedMesh(lampGeo, lampMat, lightPositions.length);
+
+    const haloGeo = new THREE.PlaneGeometry(3.8, 3.8);
+    const haloMat = new THREE.MeshBasicMaterial({
+      map: textures.getHaloTexture(),
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    const haloInst = new THREE.InstancedMesh(haloGeo, haloMat, lightPositions.length);
+
+    const dummy = new THREE.Object3D();
+    lightPositions.forEach((lp, idx) => {
+      dummy.position.set(lp.x, lp.y + 2.95, lp.z);
+      dummy.rotation.set(0, lp.yaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      poleInst.setMatrixAt(idx, dummy.matrix);
+
+      dummy.position.set(lp.x, lp.y + 5.8, lp.z);
+      dummy.updateMatrix();
+      lampInst.setMatrixAt(idx, dummy.matrix);
+
+      dummy.position.set(lp.x, lp.y + 5.75, lp.z);
+      dummy.rotation.set(0, lp.yaw, 0);
+      dummy.updateMatrix();
+      haloInst.setMatrixAt(idx, dummy.matrix);
+    });
+    scene.add(poleInst, lampInst, haloInst);
+  }
+
+  const lightPool: THREE.PointLight[] = [];
+  for (let i = 0; i < 8; i++) {
+    const pl = new THREE.PointLight(0xffddb0, 26, 36, 1.45);
+    pl.position.set(0, -100, 0);
+    scene.add(pl);
+    lightPool.push(pl);
+  }
+
+  // 2. 北海道名物：赤白の矢羽根（固定式視線誘導柱）
+  buildArrowFeathers(scene, mapData, textures, inSafeBounds);
+
+  // 3. 電柱＋街区表示板＋架空電線＋交差点青看板
+  const intersectionNodes = mapData.raw.navNodes.filter((n) => n.neighbors.length >= 3);
+  const placedPlateCells = new Set<string>();
+  const placedGuideCells = new Set<string>();
+  const poleCoords: { x: number; y: number; z: number }[] = [];
+  const woodMat = new THREE.MeshStandardMaterial({ color: 0x3b3530, roughness: 0.88 });
+
+  let plateCount = 0;
+  let guideCount = 0;
+
+  for (const node of intersectionNodes) {
+    if (!inSafeBounds(node.x, node.z, 26)) continue;
+    const distToStation = Math.hypot(node.x - goal.x, node.z - goal.z);
+
+    // 街区表示板（澄川5条含む全域約110本）
+    const pCell = `${Math.round(node.x / 72)},${Math.round(node.z / 72)}`;
+    if (!placedPlateCells.has(pCell) && plateCount < 110) {
+      placedPlateCells.add(pCell);
+      const px = node.x + 3.2;
+      const pz = node.z + 3.2;
+      const py = mapData.getElevation(px, pz);
+      const addr = mapData.getAddressLabel(px, pz);
+      poleCoords.push({ x: px, y: py, z: pz });
+
+      const group = new THREE.Group();
+      group.position.set(px, py, pz);
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.17, 7.6, 6), woodMat);
+      pole.position.y = 3.8;
+      group.add(pole);
+
+      // 腕金（電柱上部のクロスアーム）
+      const arm = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.12, 0.12), woodMat);
+      arm.position.y = 7.1;
+      group.add(arm);
+
+      const plateTex = textures.getAddressPlateTexture(addr);
+      const plateMat = new THREE.MeshStandardMaterial({
+        map: plateTex,
+        emissiveMap: plateTex,
+        emissive: new THREE.Color(0xffffff),
+        emissiveIntensity: 0.5,
+        roughness: 0.35,
+      });
+      const plate = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.86, 0.08), plateMat);
+      plate.position.set(0, 2.35, 0.18);
+      group.add(plate);
+
+      const plateBack = plate.clone();
+      plateBack.position.set(0, 2.35, -0.18);
+      plateBack.rotation.y = Math.PI;
+      group.add(plateBack);
+
+      scene.add(group);
+      plateCount++;
+    }
+
+    // 交差点青看板（澄川5条含む主要交差点 約48箇所）
+    const gCell = `${Math.round(node.x / 110)},${Math.round(node.z / 110)}`;
+    if (distToStation > 45 && !placedGuideCells.has(gCell) && guideCount < 48) {
+      placedGuideCells.add(gCell);
+      const gx = node.x - 3.6;
+      const gz = node.z + 3.0;
+      const gy = mapData.getElevation(gx, gz);
+
+      const roadDist = navGraph.getRoadDistance(node.x, node.z, goal.x, goal.z);
+      const dirToGoalX = goal.x - node.x;
+      const dirToGoalZ = goal.z - node.z;
+      const yawToPlayerFacing = Math.atan2(dirToGoalX, dirToGoalZ);
+
+      const boardYaw = Math.round(yawToPlayerFacing / (Math.PI / 2)) * (Math.PI / 2);
+      const localRightX = Math.cos(boardYaw);
+      const localRightZ = -Math.sin(boardYaw);
+      const dotRight = dirToGoalX * localRightX + dirToGoalZ * localRightZ;
+      const dotForward = -dirToGoalX * Math.sin(boardYaw) - dirToGoalZ * Math.cos(boardYaw);
+
+      let arrow = '↑';
+      if (Math.abs(dotRight) > Math.abs(dotForward) * 0.6) {
+        arrow = dotRight > 0 ? '→' : '←';
+      }
+
+      const addrSub = mapData.getAddressLabel(node.x, node.z);
+      const guideTex = textures.getRoadGuideSignTexture(arrow, roadDist, addrSub);
+
+      const gGroup = new THREE.Group();
+      gGroup.position.set(gx, gy, gz);
+      gGroup.rotation.y = boardYaw;
+
+      const gPole = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.11, 0.13, 4.6, 6),
+        new THREE.MeshStandardMaterial({ color: 0x5c6673 })
+      );
+      gPole.position.y = 2.3;
+      gGroup.add(gPole);
+
+      const gMat = new THREE.MeshStandardMaterial({
+        map: guideTex,
+        emissiveMap: guideTex,
+        emissive: new THREE.Color(0xffffff),
+        emissiveIntensity: 0.48,
+        roughness: 0.35,
+      });
+      const board = new THREE.Mesh(new THREE.BoxGeometry(2.5, 1.25, 0.14), gMat);
+      board.position.y = 3.9;
+      gGroup.add(board);
+
+      scene.add(gGroup);
+      guideCount++;
+    }
+  }
+
+  // 電柱間の架空電線（たわみカテナリー曲線）
+  buildPowerLines(scene, poleCoords);
+
+  // 4. 雪が積もったトドマツ風針葉樹＋路上駐車車両（公園固有設備は LandmarkBuilder で構築）
+  buildWinterTrees(scene, mapData, inSafeBounds);
+  buildParkedSnowCars(scene, mapData, inSafeBounds);
+
+  // 5. 光る自動販売機
+  const vendingTex = textures.getVendingTexture();
+  const vendingMat = new THREE.MeshStandardMaterial({
+    map: vendingTex,
+    emissiveMap: vendingTex,
+    emissive: new THREE.Color(0xdcf0ff),
+    emissiveIntensity: 0.92,
+    roughness: 0.25,
+  });
+  const placedVendCells = new Set<string>();
+  let vendCount = 0;
+  for (let i = 0; i < mapData.raw.navNodes.length && vendCount < 36; i += 19) {
+    const n = mapData.raw.navNodes[i];
+    if (!inSafeBounds(n.x, n.z, 26)) continue;
+    const vCell = `${Math.round(n.x / 120)},${Math.round(n.z / 120)}`;
+    if (placedVendCells.has(vCell)) continue;
+    placedVendCells.add(vCell);
+
+    const vx = n.x + 3.4;
+    const vz = n.z - 2.4;
+    const vy = mapData.getElevation(vx, vz);
+    const vend = new THREE.Mesh(new THREE.BoxGeometry(1.15, 1.85, 0.8), vendingMat);
+    vend.position.set(vx, vy + 0.92, vz);
+    vend.rotation.y = (vendCount % 4) * (Math.PI / 2);
+    scene.add(vend);
+    vendCount++;
+  }
+
+  // 6. 隠れ場所（ゴミステーション・公衆電話ボックス・除雪シェルター）
+  const placedHideCells = new Set<string>();
+  const cageMat = new THREE.MeshStandardMaterial({ color: 0x3b4958, roughness: 0.6, metalness: 0.4 });
+  const blueNetMat = new THREE.MeshStandardMaterial({
+    color: 0x1e66b8,
+    roughness: 0.7,
+    transparent: true,
+    opacity: 0.78,
+  });
+  const phoneGlassMat = new THREE.MeshStandardMaterial({
+    color: 0x9cd1b8,
+    emissive: new THREE.Color(0x1f4f38),
+    emissiveIntensity: 0.65,
+    transparent: true,
+    opacity: 0.72,
+  });
+  const shelterSnowMat = new THREE.MeshStandardMaterial({ color: 0xcfe0f5, roughness: 0.9 });
+
+  for (let i = 5; i < mapData.raw.navNodes.length && hidingSpots.length < 118; i += 7) {
+    const n = mapData.raw.navNodes[i];
+    if (!inSafeBounds(n.x, n.z, 26)) continue;
+    if (Math.hypot(n.x - goal.x, n.z - goal.z) < 28) continue;
+
+    const hCell = `${Math.round(n.x / 68)},${Math.round(n.z / 68)}`;
+    if (placedHideCells.has(hCell)) continue;
+    placedHideCells.add(hCell);
+
+    const nb = n.neighbors.length > 0 ? mapData.raw.navNodes[n.neighbors[0]] : null;
+    const dirAngle = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
+    const sideAngle = dirAngle + Math.PI / 2;
+    const offsetDist = n.roadType === 'primary' || n.roadType === 'secondary' ? 5.6 : 3.4;
+
+    const hx = n.x + Math.sin(sideAngle) * offsetDist;
+    const hz = n.z + Math.cos(sideAngle) * offsetDist;
+    const hy = mapData.getElevation(hx, hz);
+    const facingRoadYaw = Math.atan2(n.x - hx, n.z - hz);
+
+    const mod = hidingSpots.length % 5;
+    let kind: HidingSpotKind = 'garbage';
+    let label = 'ゴミステーション';
+    if (mod === 1) {
+      kind = 'phonebox';
+      label = '公衆電話ボックス';
+    } else if (mod === 3) {
+      kind = 'shelter';
+      label = '除雪シェルター陰';
+    }
+
+    const spotGroup = new THREE.Group();
+    spotGroup.position.set(hx, hy, hz);
+    spotGroup.rotation.y = facingRoadYaw;
+
+    if (kind === 'garbage') {
+      const back = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.55, 0.1), cageMat);
+      back.position.set(0, 0.78, -0.75);
+      const left = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.55, 1.5), cageMat);
+      left.position.set(-1.0, 0.78, 0);
+      const right = new THREE.Mesh(new THREE.BoxGeometry(0.1, 1.55, 1.5), cageMat);
+      right.position.set(1.0, 0.78, 0);
+      const top = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.12, 1.55), blueNetMat);
+      top.position.set(0, 1.58, 0);
+      const frontNet = new THREE.Mesh(new THREE.BoxGeometry(1.9, 1.25, 0.06), blueNetMat);
+      frontNet.position.set(0, 0.65, 0.72);
+      spotGroup.add(back, left, right, top, frontNet);
+    } else if (kind === 'phonebox') {
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(1.25, 2.35, 1.25), phoneGlassMat);
+      frame.position.y = 1.18;
+      const cap = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.25, 1.35), cageMat);
+      cap.position.y = 2.4;
+      spotGroup.add(frame, cap);
+    } else {
+      const wallBack = new THREE.Mesh(new THREE.BoxGeometry(2.3, 1.85, 0.14), cageMat);
+      wallBack.position.set(0, 0.92, -0.8);
+      const wallL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.85, 1.65), cageMat);
+      wallL.position.set(-1.08, 0.92, 0);
+      const wallR = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.85, 1.65), cageMat);
+      wallR.position.set(1.08, 0.92, 0);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(2.5, 0.28, 1.9), shelterSnowMat);
+      roof.position.set(0, 1.92, 0);
+      spotGroup.add(wallBack, wallL, wallR, roof);
+    }
+
+    scene.add(spotGroup);
+    hidingSpots.push({
+      id: `hide_${hidingSpots.length}`,
+      x: hx,
+      y: hy,
+      z: hz,
+      yaw: facingRoadYaw,
+      kind,
+      label,
+    });
+  }
+
+  // 7. 札幌仕様・縦型LED信号機＋横断歩道＋通り名プレート＋バス停＋ガードレール・排雪・住宅カーポート
+  const updateTrafficSignals = buildTrafficLightsAndCrosswalks(scene, mapData, textures, inSafeBounds);
+  buildBusStops(scene, mapData, textures, inSafeBounds);
+  buildGuardrailsAndSnowbanks(scene, mapData, inSafeBounds);
+  buildResidentialDetails(scene, mapData, inSafeBounds);
+
+  return {
+    hidingSpots,
+    updateLights(playerX: number, _playerY: number, playerZ: number) {
+      if (streetLights.length === 0) return;
+      const nearest: { idx: number; dSq: number }[] = [];
+      for (let i = 0; i < streetLights.length; i++) {
+        const sl = streetLights[i];
+        const dSq = (sl.x - playerX) ** 2 + (sl.z - playerZ) ** 2;
+        if (dSq > 105 * 105) continue;
+        nearest.push({ idx: i, dSq });
+      }
+      nearest.sort((a, b) => a.dSq - b.dSq);
+      for (let k = 0; k < lightPool.length; k++) {
+        const pl = lightPool[k];
+        if (k < nearest.length) {
+          const sl = streetLights[nearest[k].idx];
+          pl.position.set(sl.x, sl.y, sl.z);
+          pl.color.setHex(sl.isMain ? 0xffe4bd : 0xd0e4ff);
+          pl.intensity = sl.isMain ? 34 : 22;
+        } else {
+          pl.intensity = 0;
+        }
+      }
+    },
+    updateAnimatedProps(elapsedSec: number) {
+      updateTrafficSignals(elapsedSec);
+    },
+  };
+}
+
+function buildArrowFeathers(
+  scene: THREE.Scene,
+  mapData: MapData,
+  textures: TextureFactory,
+  inSafeBounds: (x: number, z: number, pad?: number) => boolean
+): void {
+  const spots: { x: number; y: number; z: number; yaw: number }[] = [];
+  const used = new Set<string>();
+
+  for (const road of mapData.raw.roads) {
+    if (road.type !== 'primary' && road.type !== 'secondary' && road.type !== 'tertiary') continue;
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const [ax, az] = road.points[i];
+      const [bx, bz] = road.points[i + 1];
+      const len = Math.hypot(bx - ax, bz - az);
+      if (len < 15) continue;
+      const mx = (ax + bx) * 0.5;
+      const mz = (az + bz) * 0.5;
+      if (!inSafeBounds(mx, mz, 25)) continue;
+      const key = `${Math.round(mx / 48)},${Math.round(mz / 48)}`;
+      if (used.has(key)) continue;
+      used.add(key);
+
+      const yaw = Math.atan2(bx - ax, bz - az);
+      const nx = -(bz - az) / len;
+      const nz = (bx - ax) / len;
+      const px = mx + nx * (road.width * 0.5 + 0.9);
+      const pz = mz + nz * (road.width * 0.5 + 0.9);
+      spots.push({ x: px, y: mapData.getElevation(px, pz), z: pz, yaw });
+      if (spots.length >= 60) break;
+    }
+    if (spots.length >= 60) break;
+  }
+
+  if (spots.length === 0) return;
+
+  const poleInst = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.06, 0.08, 4.9, 6),
+    new THREE.MeshStandardMaterial({ color: 0xe6edf5, roughness: 0.5 }),
+    spots.length
+  );
+  const armInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1.4, 0.08, 0.08),
+    new THREE.MeshStandardMaterial({ color: 0xe6edf5, roughness: 0.5 }),
+    spots.length
+  );
+  const arrowTex = textures.getArrowFeatherTexture();
+  const signInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(0.45, 0.9, 0.08),
+    new THREE.MeshStandardMaterial({
+      map: arrowTex,
+      emissiveMap: arrowTex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: 0.25,
+      roughness: 0.35,
+    }),
+    spots.length
+  );
+
+  const dummy = new THREE.Object3D();
+  spots.forEach((s, idx) => {
+    dummy.position.set(s.x, s.y + 2.45, s.z);
+    dummy.rotation.set(0, s.yaw, 0);
+    dummy.updateMatrix();
+    poleInst.setMatrixAt(idx, dummy.matrix);
+
+    const inRoadX = -Math.cos(s.yaw) * 0.65;
+    const inRoadZ = Math.sin(s.yaw) * 0.65;
+    dummy.position.set(s.x + inRoadX, s.y + 4.82, s.z + inRoadZ);
+    dummy.updateMatrix();
+    armInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(s.x + inRoadX * 1.45, s.y + 4.32, s.z + inRoadZ * 1.45);
+    dummy.updateMatrix();
+    signInst.setMatrixAt(idx, dummy.matrix);
+  });
+
+  scene.add(poleInst, armInst, signInst);
+}
+
+function buildPowerLines(scene: THREE.Scene, poles: { x: number; y: number; z: number }[]): void {
+  if (poles.length < 2) return;
+  const lineVerts: number[] = [];
+  for (let i = 0; i < poles.length; i++) {
+    const a = poles[i];
+    let linked = 0;
+    for (let j = i + 1; j < poles.length && linked < 2; j++) {
+      const b = poles[j];
+      const d = Math.hypot(b.x - a.x, b.z - a.z);
+      if (d < 18 || d > 95) continue;
+      linked++;
+      const segs = 6;
+      for (let s = 0; s < segs; s++) {
+        const t0 = s / segs;
+        const t1 = (s + 1) / segs;
+        const sag0 = Math.sin(t0 * Math.PI) * 1.15;
+        const sag1 = Math.sin(t1 * Math.PI) * 1.15;
+        lineVerts.push(
+          a.x + (b.x - a.x) * t0,
+          a.y + 7.05 + (b.y - a.y) * t0 - sag0,
+          a.z + (b.z - a.z) * t0,
+          a.x + (b.x - a.x) * t1,
+          a.y + 7.05 + (b.y - a.y) * t1 - sag1,
+          a.z + (b.z - a.z) * t1
+        );
+      }
+    }
+  }
+  if (lineVerts.length === 0) return;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(lineVerts, 3));
+  const mat = new THREE.LineBasicMaterial({ color: 0x161d28, transparent: true, opacity: 0.78 });
+  scene.add(new THREE.LineSegments(geo, mat));
+}
+
+function buildWinterTrees(
+  scene: THREE.Scene,
+  mapData: MapData,
+  inSafeBounds: (x: number, z: number, pad?: number) => boolean
+): void {
+  const trees: { x: number; y: number; z: number; scale: number }[] = [];
+  const used = new Set<string>();
+  let seed = 77;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) % 4294967296;
+    return seed / 4294967296;
+  };
+
+  for (let i = 5; i < mapData.raw.navNodes.length && trees.length < 150; i += 13) {
+    const n = mapData.raw.navNodes[i];
+    const tx = n.x + (rand() - 0.5) * 24;
+    const tz = n.z + (rand() - 0.5) * 24;
+    if (Math.hypot(tx - n.x, tz - n.z) < 6.2) continue;
+    if (!inSafeBounds(tx, tz, 24)) continue;
+    const key = `${Math.round(tx / 32)},${Math.round(tz / 32)}`;
+    if (used.has(key)) continue;
+    used.add(key);
+    trees.push({ x: tx, y: mapData.getElevation(tx, tz), z: tz, scale: 0.8 + rand() * 0.65 });
+  }
+
+  if (trees.length === 0) return;
+  const trunkInst = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.16, 0.22, 2.2, 6),
+    new THREE.MeshStandardMaterial({ color: 0x3b2c23, roughness: 0.9 }),
+    trees.length
+  );
+  const pineInst = new THREE.InstancedMesh(
+    new THREE.ConeGeometry(1.5, 4.4, 7),
+    new THREE.MeshStandardMaterial({ color: 0x1c382c, roughness: 0.88 }),
+    trees.length
+  );
+  const snowCapInst = new THREE.InstancedMesh(
+    new THREE.ConeGeometry(1.38, 1.9, 7),
+    new THREE.MeshStandardMaterial({ color: 0xdbe6f6, roughness: 0.92 }),
+    trees.length
+  );
+
+  const dummy = new THREE.Object3D();
+  trees.forEach((t, idx) => {
+    dummy.position.set(t.x, t.y + 1.0 * t.scale, t.z);
+    dummy.rotation.set(0, idx * 1.1, 0);
+    dummy.scale.setScalar(t.scale);
+    dummy.updateMatrix();
+    trunkInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(t.x, t.y + 3.4 * t.scale, t.z);
+    dummy.updateMatrix();
+    pineInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(t.x, t.y + 4.7 * t.scale, t.z);
+    dummy.updateMatrix();
+    snowCapInst.setMatrixAt(idx, dummy.matrix);
+  });
+  scene.add(trunkInst, pineInst, snowCapInst);
+}
+
+function buildParkedSnowCars(
+  scene: THREE.Scene,
+  mapData: MapData,
+  inSafeBounds: (x: number, z: number, pad?: number) => boolean
+): void {
+  const cars: { x: number; y: number; z: number; yaw: number }[] = [];
+  const used = new Set<string>();
+
+  for (let i = 15; i < mapData.raw.navNodes.length && cars.length < 48; i += 37) {
+    const n = mapData.raw.navNodes[i];
+    if (n.roadType === 'footway') continue;
+    if (!inSafeBounds(n.x, n.z, 30)) continue;
+    const key = `${Math.round(n.x / 75)},${Math.round(n.z / 75)}`;
+    if (used.has(key)) continue;
+    used.add(key);
+
+    const nb = n.neighbors.length > 0 ? mapData.raw.navNodes[n.neighbors[0]] : null;
+    const yaw = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
+    const sideX = Math.cos(yaw) * (n.roadType === 'primary' ? 4.4 : 2.3);
+    const sideZ = -Math.sin(yaw) * (n.roadType === 'primary' ? 4.4 : 2.3);
+    const cx = n.x + sideX;
+    const cz = n.z + sideZ;
+    cars.push({ x: cx, y: mapData.getElevation(cx, cz), z: cz, yaw });
+  }
+
+  if (cars.length === 0) return;
+
+  const bodyInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1.75, 0.72, 4.1),
+    new THREE.MeshStandardMaterial({ color: 0x384352, roughness: 0.35, metalness: 0.45 }),
+    cars.length
+  );
+  const cabinInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1.52, 0.56, 2.15),
+    new THREE.MeshStandardMaterial({ color: 0x1b232e, roughness: 0.15, metalness: 0.3 }),
+    cars.length
+  );
+  const snowInst = new THREE.InstancedMesh(
+    new THREE.BoxGeometry(1.48, 0.18, 2.05),
+    new THREE.MeshStandardMaterial({ color: 0xdbe7f6, roughness: 0.92 }),
+    cars.length
+  );
+
+  const dummy = new THREE.Object3D();
+  cars.forEach((c, idx) => {
+    dummy.position.set(c.x, c.y + 0.45, c.z);
+    dummy.rotation.set(0, c.yaw, 0);
+    dummy.updateMatrix();
+    bodyInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(c.x, c.y + 1.05, c.z);
+    dummy.updateMatrix();
+    cabinInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(c.x, c.y + 1.38, c.z);
+    dummy.updateMatrix();
+    snowInst.setMatrixAt(idx, dummy.matrix);
+  });
+  scene.add(bodyInst, cabinInst, snowInst);
+}
+
+/**
+ * 札幌の冬仕様・縦型LED信号機＆横断歩道＆通り名標識を主要交差点に配置する。
+ */
+function buildTrafficLightsAndCrosswalks(
+  scene: THREE.Scene,
+  mapData: MapData,
+  textures: TextureFactory,
+  inSafeBounds: (x: number, z: number, pad?: number) => boolean
+): (elapsedSec: number) => void {
+  const majorIntersections = mapData.raw.navNodes.filter(
+    (n) =>
+      n.neighbors.length >= 3 &&
+      (n.roadType === 'primary' || n.roadType === 'secondary' || n.roadType === 'tertiary') &&
+      inSafeBounds(n.x, n.z, 32)
+  );
+
+  const selected: { x: number; z: number; yaw: number; roadName: string }[] = [];
+  for (const n of majorIntersections) {
+    if (selected.some((s) => Math.hypot(s.x - n.x, s.z - n.z) < 75)) continue;
+    const nb = mapData.raw.navNodes[n.neighbors[0]];
+    const yaw = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
+    const ctx = mapData.getLocationContext(n.x, n.z);
+    selected.push({ x: n.x, z: n.z, yaw, roadName: ctx.nearestRoad });
+    if (selected.length >= 22) break;
+  }
+
+  if (selected.length === 0) return () => {};
+
+  const poleMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, metalness: 0.55, roughness: 0.45 });
+  const housingMat = new THREE.MeshStandardMaterial({ color: 0x1e2530, roughness: 0.55 });
+
+  // Group A (主道路方向) / Group B (交差方向) 共有LEDマテリアル
+  const makeLampMat = (hex: number) =>
+    new THREE.MeshStandardMaterial({
+      color: hex,
+      emissive: new THREE.Color(hex),
+      emissiveIntensity: 0.08,
+      roughness: 0.2,
+    });
+
+  const lampMatA = {
+    red: makeLampMat(0xef4444),
+    yellow: makeLampMat(0xfacc15),
+    green: makeLampMat(0x10b981),
+  };
+  const lampMatB = {
+    red: makeLampMat(0xef4444),
+    yellow: makeLampMat(0xfacc15),
+    green: makeLampMat(0x10b981),
+  };
+
+  const poleGeo = new THREE.CylinderGeometry(0.11, 0.14, 6.2, 8);
+  const armGeo = new THREE.BoxGeometry(0.14, 0.14, 4.4);
+  const boxGeo = new THREE.BoxGeometry(0.42, 1.25, 0.32);
+  const lensGeo = new THREE.SphereGeometry(0.12, 8, 8);
+  const pedBoxGeo = new THREE.BoxGeometry(0.28, 0.56, 0.24);
+  const stripeGeo = new THREE.BoxGeometry(0.55, 0.03, 2.5);
+  const stripeMat = new THREE.MeshStandardMaterial({ color: 0xdbe4ef, roughness: 0.65 });
+
+  const zebraTransforms: { x: number; y: number; z: number; yaw: number }[] = [];
+
+  for (const inter of selected) {
+    const cornerConfigs: [number, number, boolean][] = [
+      [inter.yaw + Math.PI * 0.25, inter.yaw, true],
+      [inter.yaw - Math.PI * 0.75, inter.yaw + Math.PI, true],
+      [inter.yaw - Math.PI * 0.25, inter.yaw + Math.PI * 0.5, false],
+    ];
+
+    for (const [cornerAngle, facingYaw, isGroupA] of cornerConfigs) {
+      const dist = 5.4;
+      const px = inter.x + Math.sin(cornerAngle) * dist;
+      const pz = inter.z + Math.cos(cornerAngle) * dist;
+      const py = mapData.getElevation(px, pz);
+
+      const g = new THREE.Group();
+      g.position.set(px, py, pz);
+      g.rotation.y = facingYaw;
+
+      const pole = new THREE.Mesh(poleGeo, poleMat);
+      pole.position.y = 3.1;
+      const arm = new THREE.Mesh(armGeo, poleMat);
+      arm.position.set(0, 5.7, 2.0);
+      const box = new THREE.Mesh(boxGeo, housingMat);
+      box.position.set(0, 5.45, 3.6);
+      g.add(pole, arm, box);
+
+      const mats = isGroupA ? lampMatA : lampMatB;
+      const redLens = new THREE.Mesh(lensGeo, mats.red);
+      redLens.position.set(0, 5.82, 3.74);
+      const yellowLens = new THREE.Mesh(lensGeo, mats.yellow);
+      yellowLens.position.set(0, 5.45, 3.74);
+      const greenLens = new THREE.Mesh(lensGeo, mats.green);
+      greenLens.position.set(0, 5.08, 3.74);
+      g.add(redLens, yellowLens, greenLens);
+
+      // 歩行者用信号機（縦型2灯）
+      const pedBox = new THREE.Mesh(pedBoxGeo, housingMat);
+      pedBox.position.set(0, 3.35, 0.24);
+      const pedRed = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 0.06), mats.red);
+      pedRed.position.set(0, 3.48, 0.36);
+      const pedGreen = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 0.06), mats.green);
+      pedGreen.position.set(0, 3.22, 0.36);
+      g.add(pedBox, pedRed, pedGreen);
+
+      // 主側ポール1基に通り名標識（「平岸通」「福住桑園通」「澄川通」等）を掲示
+      if (isGroupA && cornerAngle > inter.yaw) {
+        const signLabel =
+          inter.roadName && inter.roadName !== '生活道路' && inter.roadName !== '住宅街路'
+            ? inter.roadName
+            : '澄川';
+        const signTex = textures.getStreetNameSignTexture(signLabel);
+        const nameBoard = new THREE.Mesh(
+          new THREE.BoxGeometry(1.45, 0.42, 0.08),
+          new THREE.MeshStandardMaterial({
+            map: signTex,
+            emissiveMap: signTex,
+            emissive: new THREE.Color(0xffffff),
+            emissiveIntensity: 0.42,
+            roughness: 0.35,
+          })
+        );
+        nameBoard.position.set(0, 4.9, 2.25);
+        g.add(nameBoard);
+      }
+
+      scene.add(g);
+    }
+
+    // 4方向の横断歩道ゼブラ帯をデータ収集
+    for (let dir = 0; dir < 4; dir++) {
+      const a = inter.yaw + dir * (Math.PI / 2);
+      const cx = inter.x + Math.sin(a) * 6.2;
+      const cz = inter.z + Math.cos(a) * 6.2;
+      const perpX = Math.cos(a);
+      const perpZ = -Math.sin(a);
+      for (let s = -3; s <= 3; s++) {
+        const sx = cx + perpX * (s * 1.15);
+        const sz = cz + perpZ * (s * 1.15);
+        const sy = mapData.getElevation(sx, sz) + 0.07;
+        zebraTransforms.push({ x: sx, y: sy, z: sz, yaw: a });
+      }
+    }
+  }
+
+  if (zebraTransforms.length > 0) {
+    const zebraInst = new THREE.InstancedMesh(stripeGeo, stripeMat, zebraTransforms.length);
+    const dummy = new THREE.Object3D();
+    zebraTransforms.forEach((z, idx) => {
+      dummy.position.set(z.x, z.y, z.z);
+      dummy.rotation.set(0, z.yaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      zebraInst.setMatrixAt(idx, dummy.matrix);
+    });
+    scene.add(zebraInst);
+  }
+
+  return (elapsedSec: number) => {
+    const phase = ((elapsedSec % 16) + 16) % 16;
+    const setGroup = (m: typeof lampMatA, state: 'G' | 'Y' | 'R') => {
+      m.green.emissiveIntensity = state === 'G' ? 2.1 : 0.06;
+      m.yellow.emissiveIntensity = state === 'Y' ? 2.1 : 0.06;
+      m.red.emissiveIntensity = state === 'R' ? 2.1 : 0.06;
+    };
+    if (phase < 6) {
+      setGroup(lampMatA, 'G');
+      setGroup(lampMatB, 'R');
+    } else if (phase < 8) {
+      setGroup(lampMatA, 'Y');
+      setGroup(lampMatB, 'R');
+    } else if (phase < 14) {
+      setGroup(lampMatA, 'R');
+      setGroup(lampMatB, 'G');
+    } else {
+      setGroup(lampMatA, 'R');
+      setGroup(lampMatB, 'Y');
+    }
+  };
+}
+
+/**
+ * 幹線道路沿いに「じょうてつバス」「北海道中央バス」の停留所を配置する。
+ */
+function buildBusStops(
+  scene: THREE.Scene,
+  mapData: MapData,
+  textures: TextureFactory,
+  inSafeBounds: (x: number, z: number, pad?: number) => boolean
+): void {
+  const goal = mapData.getGoalPosition();
+  const candidates = mapData.raw.navNodes.filter(
+    (n) =>
+      (n.roadType === 'primary' || n.roadType === 'secondary') &&
+      inSafeBounds(n.x, n.z, 28) &&
+      Math.hypot(n.x - goal.x, n.z - goal.z) > 35
+  );
+
+  const stops: { x: number; y: number; z: number; yaw: number; name: string; op: 'jotetsu' | 'chuo' }[] = [];
+  for (let i = 0; i < candidates.length && stops.length < 14; i += 4) {
+    const n = candidates[i];
+    if (stops.some((s) => Math.hypot(s.x - n.x, s.z - n.z) < 115)) continue;
+    const nb = n.neighbors.length > 0 ? mapData.raw.navNodes[n.neighbors[0]] : null;
+    const roadYaw = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
+    const sideAngle = roadYaw + Math.PI / 2;
+    const bx = n.x + Math.sin(sideAngle) * 5.2;
+    const bz = n.z + Math.cos(sideAngle) * 5.2;
+    const by = mapData.getElevation(bx, bz);
+    const addr = mapData.getAddressLabel(bx, bz).replace('南区 ', '');
+    const op: 'jotetsu' | 'chuo' = stops.length % 3 === 1 ? 'chuo' : 'jotetsu';
+    stops.push({ x: bx, y: by, z: bz, yaw: roadYaw, name: addr, op });
+  }
+
+  const poleMat = new THREE.MeshStandardMaterial({ color: 0xdbe4ef, metalness: 0.4, roughness: 0.45 });
+  const baseMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.8 });
+  const benchMat = new THREE.MeshStandardMaterial({ color: 0x6b4f3a, roughness: 0.85 });
+  const snowMat = new THREE.MeshStandardMaterial({ color: 0xdce8f6, roughness: 0.92 });
+
+  for (const s of stops) {
+    const g = new THREE.Group();
+    g.position.set(s.x, s.y, s.z);
+    g.rotation.y = s.yaw;
+
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.34, 0.25, 10), baseMat);
+    base.position.y = 0.12;
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 2.3, 8), poleMat);
+    pole.position.y = 1.25;
+
+    const signTex = textures.getBusStopSignTexture(s.name, s.op);
+    const head = new THREE.Mesh(
+      new THREE.BoxGeometry(0.56, 0.56, 0.08),
+      new THREE.MeshStandardMaterial({
+        map: signTex,
+        emissiveMap: signTex,
+        emissive: new THREE.Color(0xffffff),
+        emissiveIntensity: 0.52,
+        roughness: 0.3,
+      })
+    );
+    head.position.set(0, 2.28, 0);
+
+    const timeBox = new THREE.Mesh(
+      new THREE.BoxGeometry(0.4, 0.52, 0.1),
+      new THREE.MeshStandardMaterial({
+        color: 0xeaf2fb,
+        emissive: new THREE.Color(0x9ec5eb),
+        emissiveIntensity: 0.35,
+      })
+    );
+    timeBox.position.set(0, 1.38, 0);
+
+    // バス待ちベンチ（雪のせ）
+    const bench = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.42, 1.5), benchMat);
+    bench.position.set(-0.55, 0.22, -1.25);
+    const benchSnow = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.08, 1.42), snowMat);
+    benchSnow.position.set(-0.55, 0.46, -1.25);
+
+    g.add(base, pole, head, timeBox, bench, benchSnow);
+    scene.add(g);
+  }
+}
+
+/**
+ * 幹線道路の積雪ガードレールと住宅街路肩の除雪山（排雪バンク）を配置する。
+ */
+function buildGuardrailsAndSnowbanks(
+  scene: THREE.Scene,
+  mapData: MapData,
+  inSafeBounds: (x: number, z: number, pad?: number) => boolean
+): void {
+  const goal = mapData.getGoalPosition();
+  const rails: { x: number; y: number; z: number; yaw: number }[] = [];
+  const snowbanks: { x: number; y: number; z: number; yaw: number; scaleX: number; scaleY: number; scaleZ: number }[] =
+    [];
+  const usedRail = new Set<string>();
+  const usedSnow = new Set<string>();
+
+  for (const road of mapData.raw.roads) {
+    const isMain = road.type === 'primary' || road.type === 'secondary';
+    for (let i = 0; i < road.points.length - 1; i++) {
+      const [ax, az] = road.points[i];
+      const [bx, bz] = road.points[i + 1];
+      const segLen = Math.hypot(bx - ax, bz - az);
+      if (segLen < 12) continue;
+      const mx = (ax + bx) * 0.5;
+      const mz = (az + bz) * 0.5;
+      if (!inSafeBounds(mx, mz, 24)) continue;
+      if (Math.hypot(mx - goal.x, mz - goal.z) < 26) continue;
+
+      const yaw = Math.atan2(bx - ax, bz - az);
+      const nx = -(bz - az) / segLen;
+      const nz = (bx - ax) / segLen;
+
+      if (isMain && rails.length < 130) {
+        const rKey = `${Math.round(mx / 22)},${Math.round(mz / 22)}`;
+        if (!usedRail.has(rKey)) {
+          usedRail.add(rKey);
+          const side = i % 2 === 0 ? 1 : -1;
+          const rx = mx + nx * (road.width * 0.5 + 0.55) * side;
+          const rz = mz + nz * (road.width * 0.5 + 0.55) * side;
+          rails.push({ x: rx, y: mapData.getElevation(rx, rz), z: rz, yaw });
+        }
+      } else if (road.type === 'residential' && snowbanks.length < 150) {
+        const sKey = `${Math.round(mx / 36)},${Math.round(mz / 36)}`;
+        if (!usedSnow.has(sKey)) {
+          usedSnow.add(sKey);
+          const side = (i % 2 === 0 ? 1 : -1);
+          const sx = mx + nx * (road.width * 0.5 + 0.8) * side;
+          const sz = mz + nz * (road.width * 0.5 + 0.8) * side;
+          snowbanks.push({
+            x: sx,
+            y: mapData.getElevation(sx, sz),
+            z: sz,
+            yaw,
+            scaleX: 0.9 + ((i * 7) % 5) * 0.12,
+            scaleY: 0.65 + ((i * 3) % 4) * 0.16,
+            scaleZ: 1.6 + ((i * 11) % 5) * 0.35,
+          });
+        }
+      }
+    }
+  }
+
+  const dummy = new THREE.Object3D();
+  if (rails.length > 0) {
+    const railInst = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.14, 0.32, 4.2),
+      new THREE.MeshStandardMaterial({ color: 0xdde5ef, roughness: 0.55 }),
+      rails.length
+    );
+    const railSnowInst = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.16, 0.11, 4.2),
+      new THREE.MeshStandardMaterial({ color: 0xeef5fc, roughness: 0.9 }),
+      rails.length
+    );
+    const postInst = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(0.06, 0.06, 0.82, 6),
+      new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.6 }),
+      rails.length
+    );
+    rails.forEach((r, idx) => {
+      dummy.scale.set(1, 1, 1);
+      dummy.rotation.set(0, r.yaw, 0);
+      dummy.position.set(r.x, r.y + 0.68, r.z);
+      dummy.updateMatrix();
+      railInst.setMatrixAt(idx, dummy.matrix);
+
+      dummy.position.set(r.x, r.y + 0.88, r.z);
+      dummy.updateMatrix();
+      railSnowInst.setMatrixAt(idx, dummy.matrix);
+
+      dummy.position.set(r.x, r.y + 0.41, r.z);
+      dummy.updateMatrix();
+      postInst.setMatrixAt(idx, dummy.matrix);
+    });
+    scene.add(railInst, railSnowInst, postInst);
+  }
+
+  if (snowbanks.length > 0) {
+    const moundGeo = new THREE.SphereGeometry(0.95, 8, 6, 0, Math.PI * 2, 0, Math.PI * 0.52);
+    const moundInst = new THREE.InstancedMesh(
+      moundGeo,
+      new THREE.MeshStandardMaterial({ color: 0xdbe7f5, roughness: 0.94 }),
+      snowbanks.length
+    );
+    snowbanks.forEach((s, idx) => {
+      dummy.position.set(s.x, s.y - 0.05, s.z);
+      dummy.rotation.set(0, s.yaw, 0);
+      dummy.scale.set(s.scaleX, s.scaleY, s.scaleZ);
+      dummy.updateMatrix();
+      moundInst.setMatrixAt(idx, dummy.matrix);
+    });
+    scene.add(moundInst);
+  }
+}
+
+/**
+ * 住宅街道路沿いに雪の載ったカーポート＆ブロック塀を配置し、札幌の住宅街らしさを深める。
+ */
+function buildResidentialDetails(
+  scene: THREE.Scene,
+  mapData: MapData,
+  inSafeBounds: (x: number, z: number, pad?: number) => boolean
+): void {
+  const spots: { x: number; y: number; z: number; yaw: number }[] = [];
+  const used = new Set<string>();
+
+  for (let i = 10; i < mapData.raw.navNodes.length && spots.length < 75; i += 29) {
+    const n = mapData.raw.navNodes[i];
+    if (n.roadType !== 'residential' || !inSafeBounds(n.x, n.z, 26)) continue;
+    const key = `${Math.round(n.x / 65)},${Math.round(n.z / 65)}`;
+    if (used.has(key)) continue;
+    used.add(key);
+
+    const nb = n.neighbors.length > 0 ? mapData.raw.navNodes[n.neighbors[0]] : null;
+    const roadYaw = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
+    const sideAngle = roadYaw + (spots.length % 2 === 0 ? Math.PI / 2 : -Math.PI / 2);
+    const px = n.x + Math.sin(sideAngle) * 4.8;
+    const pz = n.z + Math.cos(sideAngle) * 4.8;
+    spots.push({ x: px, y: mapData.getElevation(px, pz), z: pz, yaw: roadYaw });
+  }
+
+  if (spots.length === 0) return;
+
+  const steelMat = new THREE.MeshStandardMaterial({ color: 0x3f4c5c, metalness: 0.45, roughness: 0.55 });
+  const roofSnowMat = new THREE.MeshStandardMaterial({ color: 0xe2ecf8, roughness: 0.92 });
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0x7b8694, roughness: 0.88 });
+
+  const roofInst = new THREE.InstancedMesh(new THREE.BoxGeometry(2.9, 0.24, 5.1), roofSnowMat, spots.length);
+  const frameInst = new THREE.InstancedMesh(new THREE.BoxGeometry(2.85, 0.14, 5.05), steelMat, spots.length);
+  const wallInst = new THREE.InstancedMesh(new THREE.BoxGeometry(0.18, 1.05, 5.2), wallMat, spots.length);
+
+  const dummy = new THREE.Object3D();
+  spots.forEach((s, idx) => {
+    dummy.scale.set(1, 1, 1);
+    dummy.rotation.set(0, s.yaw, 0);
+    dummy.position.set(s.x, s.y + 2.45, s.z);
+    dummy.updateMatrix();
+    roofInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(s.x, s.y + 2.28, s.z);
+    dummy.updateMatrix();
+    frameInst.setMatrixAt(idx, dummy.matrix);
+
+    const wallOffsetX = Math.cos(s.yaw) * 1.35;
+    const wallOffsetZ = -Math.sin(s.yaw) * 1.35;
+    dummy.position.set(s.x + wallOffsetX, s.y + 0.52, s.z + wallOffsetZ);
+    dummy.updateMatrix();
+    wallInst.setMatrixAt(idx, dummy.matrix);
+  });
+
+  scene.add(roofInst, frameInst, wallInst);
+}
