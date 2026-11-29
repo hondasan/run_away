@@ -1,21 +1,49 @@
 import * as THREE from 'three';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { PBRTextureSet } from '../world/TextureFactory';
 
 /**
- * 青鬼オマージュの巨大な青白い追跡者（全高約 2.8m）の立体造形 3D モデル。
+ * 青鬼オマージュの巨大な青白い追跡者（全高約 2.8m）の 3D モデル（Blender リグ付き GLB 優先 + 手続き型フォールバック）。
  */
 export class ChaserMesh {
   public readonly group = new THREE.Group();
   private readonly headGroup = new THREE.Group();
-  private readonly leftPupil: THREE.Mesh;
-  private readonly rightPupil: THREE.Mesh;
+  private leftPupil?: THREE.Mesh;
+  private rightPupil?: THREE.Mesh;
   private readonly leftArm = new THREE.Group();
   private readonly rightArm = new THREE.Group();
   private readonly leftLeg = new THREE.Group();
   private readonly rightLeg = new THREE.Group();
   private animTime = 0;
 
-  constructor(skinPbr?: PBRTextureSet) {
+  private mixer: THREE.AnimationMixer | null = null;
+  private readonly actions = new Map<string, THREE.AnimationAction>();
+  private activeActionName = '';
+
+  constructor(skinPbr?: PBRTextureSet, chaserGltf?: GLTF | null) {
+    if (chaserGltf) {
+      const root = SkeletonUtils.clone(chaserGltf.scene);
+      root.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+        }
+      });
+      this.group.add(root);
+
+      this.mixer = new THREE.AnimationMixer(root);
+      for (const clip of chaserGltf.animations) {
+        this.actions.set(clip.name, this.mixer.clipAction(clip));
+      }
+      const initial = this.actions.get('Walk') ?? this.actions.values().next().value;
+      if (initial) {
+        initial.play();
+        this.activeActionName = initial.getClip().name;
+      }
+      return;
+    }
+
     const skinMat = new THREE.MeshStandardMaterial({
       color: skinPbr ? 0xffffff : 0x52579c,
       map: skinPbr?.map ?? null,
@@ -175,6 +203,30 @@ export class ChaserMesh {
     this.group.position.set(x, y, z);
     this.group.rotation.y = yaw;
 
+    if (this.mixer) {
+      const nextClip = isStunned ? 'Stun' : isAlerting ? 'Alert' : isChasing ? 'Chase' : 'Walk';
+      const nextAction = this.actions.get(nextClip);
+      if (nextAction && this.activeActionName !== nextClip) {
+        const prevAction = this.actions.get(this.activeActionName);
+        nextAction.reset().fadeIn(0.18).play();
+        if (prevAction) {
+          prevAction.fadeOut(0.18);
+        }
+        this.activeActionName = nextClip;
+      }
+      if (nextAction) {
+        if (nextClip === 'Walk') {
+          nextAction.timeScale = speed > 0.3 ? Math.max(0.75, speed / 3.0) : 0.25;
+        } else if (nextClip === 'Chase') {
+          nextAction.timeScale = Math.max(0.85, speed / 5.2);
+        } else {
+          nextAction.timeScale = 1.0;
+        }
+      }
+      this.mixer.update(dt);
+      return;
+    }
+
     if (isStunned) {
       this.animTime += dt * 22;
       this.leftLeg.rotation.x = 0;
@@ -233,7 +285,7 @@ export class ChaserMesh {
     this.headGroup.rotation.y = headYaw * 0.55;
 
     const pupilShift = Math.max(-0.04, Math.min(0.04, relYaw * 0.05));
-    this.leftPupil.position.x = -0.21 + pupilShift;
-    this.rightPupil.position.x = 0.21 + pupilShift;
+    if (this.leftPupil) this.leftPupil.position.x = -0.21 + pupilShift;
+    if (this.rightPupil) this.rightPupil.position.x = 0.21 + pupilShift;
   }
 }

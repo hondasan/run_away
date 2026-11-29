@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
@@ -21,6 +22,7 @@ import { HudAndScreens } from '../ui/HudAndScreens';
 import { buildBuildings } from '../world/BuildingBuilder';
 import { buildLandmarks } from '../world/LandmarkBuilder';
 import { MapData } from '../world/MapData';
+import { loadGameAssets } from '../world/ModelAssets';
 import { buildStationAndViaduct, type StationController } from '../world/StationBuilder';
 import { buildStreetProps, type StreetPropsController } from '../world/StreetPropsBuilder';
 import { buildTerrain } from '../world/TerrainBuilder';
@@ -51,6 +53,7 @@ export class GameEngine {
   private difficulty: Difficulty = 'normal';
   private spawnArea: SpawnArea = 'random';
   private chasers: { ai: ChaserAI; mesh: ChaserMesh }[] = [];
+  private chaserGltfAsset: GLTF | null = null;
 
   private elapsedSec = 0;
   private startAddress = '';
@@ -127,6 +130,13 @@ export class GameEngine {
     }
     const raw = (await res.json()) as SumikawaMapData;
 
+    this.ui.setLoadingStatus('Blender 3Dモデルと実写建物テクスチャを読み込み中...');
+    const [assets] = await Promise.all([
+      loadGameAssets(import.meta.env.BASE_URL),
+      this.textures.loadPhotorealBuildingTextures(import.meta.env.BASE_URL),
+    ]);
+    this.chaserGltfAsset = assets.chaser;
+
     this.ui.setLoadingStatus('札幌市南区澄川の3D地形と街並みを構築中...');
     this.mapData = new MapData(raw);
     this.collision = new CollisionSystem(this.mapData);
@@ -141,7 +151,7 @@ export class GameEngine {
     this.scene.add(hemi, moon);
 
     buildTerrain(this.scene, this.mapData, this.textures);
-    buildBuildings(this.scene, this.mapData, this.textures);
+    buildBuildings(this.scene, this.mapData, this.textures, assets.buildingParts);
     this.stationCtrl = buildStationAndViaduct(this.scene, this.mapData, this.collision, this.textures);
     this.propsCtrl = buildStreetProps(this.scene, this.mapData, this.navGraph, this.textures);
     buildLandmarks(this.scene, this.mapData, this.navGraph, this.collision, this.textures);
@@ -165,7 +175,8 @@ export class GameEngine {
           }
         },
         onExitHide: () => this.sound.playHideToggle(),
-      }
+      },
+      assets.player
     );
 
     this.ui.initMapData(this.mapData);
@@ -262,7 +273,7 @@ export class GameEngine {
       const pool = enemyNodes.length > 0 ? enemyNodes : this.navGraph.nodes;
       const en = pool[Math.floor(Math.random() * pool.length)];
       const ai = new ChaserAI(en.x, en.z, this.mapData, this.navGraph, this.collision, cfg);
-      const mesh = new ChaserMesh(skinPbr);
+      const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
       this.scene.add(mesh.group);
       this.chasers.push({ ai, mesh });
     }

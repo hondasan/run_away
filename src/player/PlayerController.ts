@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { CollisionSystem } from '../physics/CollisionSystem';
 import type { HidingSpotData } from '../types/map';
 import type { MapData } from '../world/MapData';
@@ -40,10 +42,13 @@ export class PlayerController {
 
   private readonly keys = new Set<string>();
   private readonly playerGroup: THREE.Group;
-  private readonly leftArm: THREE.Group;
-  private readonly rightArm: THREE.Group;
-  private readonly leftLeg: THREE.Group;
-  private readonly rightLeg: THREE.Group;
+  private leftArm?: THREE.Group;
+  private rightArm?: THREE.Group;
+  private leftLeg?: THREE.Group;
+  private rightLeg?: THREE.Group;
+  private mixer: THREE.AnimationMixer | null = null;
+  private readonly actions = new Map<string, THREE.AnimationAction>();
+  private activeActionName = '';
   private readonly spotLight: THREE.SpotLight;
   private readonly spotTarget: THREE.Object3D;
   private readonly beamCone: THREE.Mesh;
@@ -69,7 +74,8 @@ export class PlayerController {
     mapData: MapData,
     collision: CollisionSystem,
     hidingSpots: HidingSpotData[],
-    callbacks: PlayerCallbacks = {}
+    callbacks: PlayerCallbacks = {},
+    playerGltf?: GLTF | null
   ) {
     this.camera = camera;
     this.mapData = mapData;
@@ -139,108 +145,122 @@ export class PlayerController {
     this.breathPuff = new THREE.Mesh(breathGeo, breathMat);
     scene.add(this.breathPuff);
 
-    // 滑らかな人体シルエット TPS プレイヤーモデル（ダウンジャケット＋フード＋ニット帽＋マフラー＋ブーツ）
+    // TPS プレイヤーモデル（Blender リグ付き GLB 優先 + 手続き型フォールバック）
     this.playerGroup = new THREE.Group();
-    const jacketMat = new THREE.MeshStandardMaterial({ color: 0x2f4966, roughness: 0.62 });
-    const stripeMat = new THREE.MeshStandardMaterial({
-      color: 0xd8e4f2,
-      emissive: new THREE.Color(0x283848),
-      roughness: 0.3,
-    });
-    const pantsMat = new THREE.MeshStandardMaterial({ color: 0x1e2530, roughness: 0.8 });
-    const bootMat = new THREE.MeshStandardMaterial({ color: 0x2e231c, roughness: 0.72 });
-    const gloveMat = new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.85 });
-    const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9b39c, roughness: 0.65 });
-    const hatMat = new THREE.MeshStandardMaterial({ color: 0x993038, roughness: 0.88 });
-    const scarfMat = new THREE.MeshStandardMaterial({ color: 0xcfd9e6, roughness: 0.9 });
+    if (playerGltf) {
+      const modelRoot = SkeletonUtils.clone(playerGltf.scene);
+      modelRoot.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+        }
+      });
+      this.playerGroup.add(modelRoot);
+      this.mixer = new THREE.AnimationMixer(modelRoot);
+      for (const clip of playerGltf.animations) {
+        this.actions.set(clip.name, this.mixer.clipAction(clip));
+      }
+      const initial = this.actions.get('Idle') ?? this.actions.values().next().value;
+      if (initial) {
+        initial.play();
+        this.activeActionName = initial.getClip().name;
+      }
+    } else {
+      const jacketMat = new THREE.MeshStandardMaterial({ color: 0x2f4966, roughness: 0.62 });
+      const stripeMat = new THREE.MeshStandardMaterial({
+        color: 0xd8e4f2,
+        emissive: new THREE.Color(0x283848),
+        roughness: 0.3,
+      });
+      const pantsMat = new THREE.MeshStandardMaterial({ color: 0x1e2530, roughness: 0.8 });
+      const bootMat = new THREE.MeshStandardMaterial({ color: 0x2e231c, roughness: 0.72 });
+      const gloveMat = new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.85 });
+      const skinMat = new THREE.MeshStandardMaterial({ color: 0xd9b39c, roughness: 0.65 });
+      const hatMat = new THREE.MeshStandardMaterial({ color: 0x993038, roughness: 0.88 });
+      const scarfMat = new THREE.MeshStandardMaterial({ color: 0xcfd9e6, roughness: 0.9 });
 
-    // キルティングダウン胴体
-    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 0.42, 8, 14), jacketMat);
-    torso.scale.set(1.15, 1.0, 0.78);
-    torso.position.y = 1.15;
-    torso.castShadow = true;
-    this.playerGroup.add(torso);
+      const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 0.42, 8, 14), jacketMat);
+      torso.scale.set(1.15, 1.0, 0.78);
+      torso.position.y = 1.15;
+      torso.castShadow = true;
+      this.playerGroup.add(torso);
 
-    // 胸〜背中の反射パイピング
-    const stripe = new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.255, 0.055, 14), stripeMat);
-    stripe.scale.set(1.02, 1, 0.72);
-    stripe.position.y = 1.24;
-    this.playerGroup.add(stripe);
+      const stripe = new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.255, 0.055, 14), stripeMat);
+      stripe.scale.set(1.02, 1, 0.72);
+      stripe.position.y = 1.24;
+      this.playerGroup.add(stripe);
 
-    // 襟＆背中に垂れるマフラー
-    const scarfRing = new THREE.Mesh(new THREE.TorusGeometry(0.145, 0.05, 8, 14), scarfMat);
-    scarfRing.rotation.x = Math.PI / 2;
-    scarfRing.position.y = 1.5;
-    const scarfTail = new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.26, 4, 8), scarfMat);
-    scarfTail.rotation.x = 0.22;
-    scarfTail.position.set(0.07, 1.34, 0.17);
-    this.playerGroup.add(scarfRing, scarfTail);
+      const scarfRing = new THREE.Mesh(new THREE.TorusGeometry(0.145, 0.05, 8, 14), scarfMat);
+      scarfRing.rotation.x = Math.PI / 2;
+      scarfRing.position.y = 1.5;
+      const scarfTail = new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.26, 4, 8), scarfMat);
+      scarfTail.rotation.x = 0.22;
+      scarfTail.position.set(0.07, 1.34, 0.17);
+      this.playerGroup.add(scarfRing, scarfTail);
 
-    // 頭部＆折り返し付きニット帽＋ポンポン
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.148, 16, 12), skinMat);
-    head.position.y = 1.67;
-    head.castShadow = true;
-    this.playerGroup.add(head);
+      const head = new THREE.Mesh(new THREE.SphereGeometry(0.148, 16, 12), skinMat);
+      head.position.y = 1.67;
+      head.castShadow = true;
+      this.playerGroup.add(head);
 
-    const beanie = new THREE.Mesh(
-      new THREE.SphereGeometry(0.158, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.62),
-      hatMat
-    );
-    beanie.position.y = 1.69;
-    const hatRim = new THREE.Mesh(new THREE.TorusGeometry(0.145, 0.032, 8, 16), hatMat);
-    hatRim.rotation.x = Math.PI / 2;
-    hatRim.position.y = 1.7;
-    const pom = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 8), scarfMat);
-    pom.position.set(0, 1.86, 0.03);
-    this.playerGroup.add(beanie, hatRim, pom);
+      const beanie = new THREE.Mesh(
+        new THREE.SphereGeometry(0.158, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.62),
+        hatMat
+      );
+      beanie.position.y = 1.69;
+      const hatRim = new THREE.Mesh(new THREE.TorusGeometry(0.145, 0.032, 8, 16), hatMat);
+      hatRim.rotation.x = Math.PI / 2;
+      hatRim.position.y = 1.7;
+      const pom = new THREE.Mesh(new THREE.SphereGeometry(0.045, 10, 8), scarfMat);
+      pom.position.set(0, 1.86, 0.03);
+      this.playerGroup.add(beanie, hatRim, pom);
 
-    // 腕＋手袋
-    this.leftArm = new THREE.Group();
-    this.leftArm.position.set(-0.29, 1.43, 0);
-    const lArmMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.42, 6, 10), jacketMat);
-    lArmMesh.position.y = -0.24;
-    lArmMesh.castShadow = true;
-    const lGlove = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), gloveMat);
-    lGlove.position.y = -0.5;
-    this.leftArm.add(lArmMesh, lGlove);
-    this.playerGroup.add(this.leftArm);
+      this.leftArm = new THREE.Group();
+      this.leftArm.position.set(-0.29, 1.43, 0);
+      const lArmMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.42, 6, 10), jacketMat);
+      lArmMesh.position.y = -0.24;
+      lArmMesh.castShadow = true;
+      const lGlove = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), gloveMat);
+      lGlove.position.y = -0.5;
+      this.leftArm.add(lArmMesh, lGlove);
+      this.playerGroup.add(this.leftArm);
 
-    this.rightArm = new THREE.Group();
-    this.rightArm.position.set(0.29, 1.43, 0);
-    const rArmMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.42, 6, 10), jacketMat);
-    rArmMesh.position.y = -0.24;
-    rArmMesh.castShadow = true;
-    const rGlove = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), gloveMat);
-    rGlove.position.y = -0.5;
-    const torch = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.028, 0.035, 0.22, 10),
-      new THREE.MeshStandardMaterial({ color: 0x22262d, metalness: 0.7 })
-    );
-    torch.rotation.x = Math.PI / 2;
-    torch.position.set(0, -0.52, -0.1);
-    this.rightArm.add(rArmMesh, rGlove, torch);
-    this.playerGroup.add(this.rightArm);
+      this.rightArm = new THREE.Group();
+      this.rightArm.position.set(0.29, 1.43, 0);
+      const rArmMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.068, 0.42, 6, 10), jacketMat);
+      rArmMesh.position.y = -0.24;
+      rArmMesh.castShadow = true;
+      const rGlove = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), gloveMat);
+      rGlove.position.y = -0.5;
+      const torch = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.028, 0.035, 0.22, 10),
+        new THREE.MeshStandardMaterial({ color: 0x22262d, metalness: 0.7 })
+      );
+      torch.rotation.x = Math.PI / 2;
+      torch.position.set(0, -0.52, -0.1);
+      this.rightArm.add(rArmMesh, rGlove, torch);
+      this.playerGroup.add(this.rightArm);
 
-    // 脚＋防寒ブーツ
-    this.leftLeg = new THREE.Group();
-    this.leftLeg.position.set(-0.125, 0.82, 0);
-    const lLegMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.082, 0.56, 6, 10), pantsMat);
-    lLegMesh.position.y = -0.34;
-    lLegMesh.castShadow = true;
-    const lBoot = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.14, 0.24), bootMat);
-    lBoot.position.set(0, -0.74, -0.03);
-    this.leftLeg.add(lLegMesh, lBoot);
-    this.playerGroup.add(this.leftLeg);
+      this.leftLeg = new THREE.Group();
+      this.leftLeg.position.set(-0.125, 0.82, 0);
+      const lLegMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.082, 0.56, 6, 10), pantsMat);
+      lLegMesh.position.y = -0.34;
+      lLegMesh.castShadow = true;
+      const lBoot = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.14, 0.24), bootMat);
+      lBoot.position.set(0, -0.74, -0.03);
+      this.leftLeg.add(lLegMesh, lBoot);
+      this.playerGroup.add(this.leftLeg);
 
-    this.rightLeg = new THREE.Group();
-    this.rightLeg.position.set(0.125, 0.82, 0);
-    const rLegMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.082, 0.56, 6, 10), pantsMat);
-    rLegMesh.position.y = -0.34;
-    rLegMesh.castShadow = true;
-    const rBoot = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.14, 0.24), bootMat);
-    rBoot.position.set(0, -0.74, -0.03);
-    this.rightLeg.add(rLegMesh, rBoot);
-    this.playerGroup.add(this.rightLeg);
+      this.rightLeg = new THREE.Group();
+      this.rightLeg.position.set(0.125, 0.82, 0);
+      const rLegMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.082, 0.56, 6, 10), pantsMat);
+      rLegMesh.position.y = -0.34;
+      rLegMesh.castShadow = true;
+      const rBoot = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.14, 0.24), bootMat);
+      rBoot.position.set(0, -0.74, -0.03);
+      this.rightLeg.add(rLegMesh, rBoot);
+      this.playerGroup.add(this.rightLeg);
+    }
 
     this.playerGroup.visible = false;
     scene.add(this.playerGroup);
@@ -531,13 +551,43 @@ export class PlayerController {
       this.playerGroup.visible = true;
       this.playerGroup.position.set(this.x, this.y, this.z);
       this.playerGroup.rotation.y = this.yaw;
-      this.playerGroup.scale.y = this.isCrouching ? 0.72 : 1.0;
 
-      const swing = this.speed > 0.5 ? Math.sin(this.walkAnimTime) * (this.isSprinting ? 0.85 : 0.48) : 0;
-      this.leftLeg.rotation.x = swing;
-      this.rightLeg.rotation.x = -swing;
-      this.leftArm.rotation.x = -swing * 0.8;
-      this.rightArm.rotation.x = this.flashlightOn ? 0.95 + this.pitch * 0.5 : swing * 0.8;
+      if (this.mixer) {
+        this.playerGroup.scale.y = 1.0;
+        const nextClip = this.isCrouching
+          ? 'Crouch'
+          : this.speed > 0.35
+            ? this.isSprinting
+              ? 'Sprint'
+              : 'Walk'
+            : 'Idle';
+        const nextAction = this.actions.get(nextClip);
+        if (nextAction && this.activeActionName !== nextClip) {
+          const prevAction = this.actions.get(this.activeActionName);
+          nextAction.reset().fadeIn(0.15).play();
+          if (prevAction) prevAction.fadeOut(0.15);
+          this.activeActionName = nextClip;
+        }
+        if (nextAction) {
+          if (nextClip === 'Crouch') {
+            nextAction.timeScale = this.speed > 0.2 ? 1.0 : 0.08;
+          } else if (nextClip === 'Walk') {
+            nextAction.timeScale = Math.max(0.75, this.speed / 4.2);
+          } else if (nextClip === 'Sprint') {
+            nextAction.timeScale = Math.max(0.9, this.speed / 6.8);
+          } else {
+            nextAction.timeScale = 1.0;
+          }
+        }
+        this.mixer.update(dt);
+      } else {
+        this.playerGroup.scale.y = this.isCrouching ? 0.72 : 1.0;
+        const swing = this.speed > 0.5 ? Math.sin(this.walkAnimTime) * (this.isSprinting ? 0.85 : 0.48) : 0;
+        if (this.leftLeg) this.leftLeg.rotation.x = swing;
+        if (this.rightLeg) this.rightLeg.rotation.x = -swing;
+        if (this.leftArm) this.leftArm.rotation.x = -swing * 0.8;
+        if (this.rightArm) this.rightArm.rotation.x = this.flashlightOn ? 0.95 + this.pitch * 0.5 : swing * 0.8;
+      }
 
       const pivotX = this.x;
       const pivotY = this.y + (this.isCrouching ? 1.05 : 1.52);

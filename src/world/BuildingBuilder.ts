@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { BuildingCategory } from '../types/map';
 import type { MapData } from './MapData';
@@ -48,19 +49,20 @@ function normalizeGeo(geo: THREE.BufferGeometry): THREE.BufferGeometry {
   return nonIndexed;
 }
 
-const HOUSE_PALETTE = [0xe2e4e8, 0xd8cbb8, 0xc9b9a6, 0x9aa4b0, 0x737d8c, 0x8f7462, 0x5c6878];
-const LOW_APT_PALETTE = [0xd4d8de, 0xcabaa8, 0xa8b0ba, 0x99877d];
-const APT_PALETTE = [0xc6ccd4, 0xb8aca0, 0x9199a4, 0x798291];
-const COMM_PALETTE = [0xd8dde4, 0xc2c8d2, 0xb5aba0];
-const PUB_PALETTE = [0xd4d8de, 0xc8c2b4];
-const SCHOOL_PALETTE = [0xe4dfd4, 0xd8d3c8];
+const HOUSE_PALETTE = [0xf4f5f7, 0xeee8df, 0xe8e2d8, 0xd8dee6, 0xdedad4, 0xe6ddd4];
+const LOW_APT_PALETTE = [0xf0f2f6, 0xe8e2da, 0xdbe0e8, 0xe3dcd6];
+const APT_PALETTE = [0xedf0f5, 0xe4dfd6, 0xd8dee6, 0xcfd6e0];
+const COMM_PALETTE = [0xf2f4f8, 0xe6e8ee, 0xe2dcd4];
+const PUB_PALETTE = [0xedf0f4, 0xe6e0d4];
+const SCHOOL_PALETTE = [0xf5f2ea, 0xece8de];
 
 type RenderCategory = Exclude<BuildingCategory, 'station' | 'gas_station'>;
 
 export function buildBuildings(
   scene: THREE.Scene,
   mapData: MapData,
-  textures: TextureFactory
+  textures: TextureFactory,
+  buildingPartsGltf?: GLTF | null
 ): void {
   const goal = mapData.getGoalPosition();
 
@@ -75,6 +77,20 @@ export function buildBuildings(
   const foundationGeos: THREE.BufferGeometry[] = [];
   const snowRoofGeos: THREE.BufferGeometry[] = [];
   const metalRoofGeos: THREE.BufferGeometry[] = [];
+
+  const balconyMats: THREE.Matrix4[] = [];
+  const porchMats: THREE.Matrix4[] = [];
+  const tankMats: THREE.Matrix4[] = [];
+  const acMats: THREE.Matrix4[] = [];
+  const ventMats: THREE.Matrix4[] = [];
+  const tempObj = new THREE.Object3D();
+  const pushProp = (list: THREE.Matrix4[], x: number, y: number, z: number, yaw: number) => {
+    tempObj.position.set(x, y, z);
+    tempObj.rotation.set(0, yaw, 0);
+    tempObj.scale.set(1, 1, 1);
+    tempObj.updateMatrix();
+    list.push(tempObj.matrix.clone());
+  };
 
   for (let idx = 0; idx < mapData.raw.buildings.length; idx++) {
     const b = mapData.raw.buildings[idx];
@@ -163,6 +179,70 @@ export function buildBuildings(
       snowCapGeo.rotateX(-Math.PI / 2);
       snowCapGeo.translate(0, topY + 0.3, 0);
       snowRoofGeos.push(normalizeGeo(snowCapGeo));
+
+      if (buildingPartsGltf && ventMats.length < 240 && idx % 3 === 0) {
+        pushProp(ventMats, cx + 0.4, topY + 0.56, cz - 0.3, (idx % 4) * (Math.PI / 2));
+      }
+    }
+
+    if (buildingPartsGltf) {
+      const edges: { ax: number; az: number; bx: number; bz: number; len: number; nx: number; nz: number; yaw: number }[] = [];
+      for (let i = 0; i < poly.length; i++) {
+        const [x1, z1] = poly[i];
+        const [x2, z2] = poly[(i + 1) % poly.length];
+        const len = Math.hypot(x2 - x1, z2 - z1);
+        if (len < 3.4) continue;
+        const nx = (z2 - z1) / len;
+        const nz = -(x2 - x1) / len;
+        edges.push({ ax: x1, az: z1, bx: x2, bz: z2, len, nx, nz, yaw: Math.atan2(nx, nz) });
+      }
+      edges.sort((a, b) => b.len - a.len);
+
+      if (edges.length > 0 && (cat === 'house' || cat === 'low_apt') && porchMats.length < 220 && idx % 2 === 0) {
+        const e = edges[0];
+        if (e.len >= 4.2) {
+          const mx = (e.ax + e.bx) * 0.5 + e.nx * 0.03;
+          const mz = (e.az + e.bz) * 0.5 + e.nz * 0.03;
+          const gy = mapData.getElevation(mx, mz);
+          pushProp(porchMats, mx, gy, mz, e.yaw);
+        }
+      }
+
+      if (edges.length > 1 && cat === 'house' && tankMats.length < 220 && idx % 2 === 1) {
+        const e = edges[1];
+        const mx = (e.ax + e.bx) * 0.5 + e.nx * 0.04;
+        const mz = (e.az + e.bz) * 0.5 + e.nz * 0.04;
+        const gy = mapData.getElevation(mx, mz);
+        pushProp(tankMats, mx, gy, mz, e.yaw);
+      }
+
+      if (
+        edges.length > 1 &&
+        (cat === 'house' || cat === 'apartments' || cat === 'commercial') &&
+        acMats.length < 260 &&
+        idx % 3 === 0
+      ) {
+        const e = edges[edges.length > 2 ? 2 : 1];
+        const mx = e.ax + (e.bx - e.ax) * 0.35 + e.nx * 0.03;
+        const mz = e.az + (e.bz - e.az) * 0.35 + e.nz * 0.03;
+        const gy = mapData.getElevation(mx, mz);
+        pushProp(acMats, mx, gy, mz, e.yaw);
+      }
+
+      if ((cat === 'apartments' || cat === 'low_apt') && wallH >= 6.0 && balconyMats.length < 260) {
+        const floors = Math.min(3, Math.floor((wallH - 2.6) / 3.0));
+        for (const e of edges.slice(0, 2)) {
+          if (e.len < 4.5) continue;
+          const ts = e.len >= 9.0 ? [0.3, 0.7] : [0.5];
+          for (const t of ts) {
+            const mx = e.ax + (e.bx - e.ax) * t + e.nx * 0.02;
+            const mz = e.az + (e.bz - e.az) * t + e.nz * 0.02;
+            for (let fl = 0; fl < floors && balconyMats.length < 260; fl++) {
+              pushProp(balconyMats, mx, bodyBottom + 2.8 + fl * 3.0, mz, e.yaw);
+            }
+          }
+        }
+      }
     }
 
     if (b.brand) {
@@ -242,6 +322,27 @@ export function buildBuildings(
       scene.add(roofMesh);
     }
     snowRoofGeos.forEach((g) => g.dispose());
+  }
+
+  if (buildingPartsGltf) {
+    const partSpecs: [string, THREE.Matrix4[]][] = [
+      ['Balcony', balconyMats],
+      ['PorchCanopy', porchMats],
+      ['KeroseneTank', tankMats],
+      ['AcUnit', acMats],
+      ['RoofVent', ventMats],
+    ];
+    for (const [partName, matrices] of partSpecs) {
+      if (matrices.length === 0) continue;
+      const obj = buildingPartsGltf.scene.getObjectByName(partName);
+      if (!obj || !(obj as THREE.Mesh).isMesh) continue;
+      const meshObj = obj as THREE.Mesh;
+      const inst = new THREE.InstancedMesh(meshObj.geometry, meshObj.material, matrices.length);
+      matrices.forEach((m, i) => inst.setMatrixAt(i, m));
+      inst.castShadow = true;
+      inst.receiveShadow = true;
+      scene.add(inst);
+    }
   }
 }
 

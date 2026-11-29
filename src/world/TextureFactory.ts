@@ -10,6 +10,76 @@ export interface PBRTextureSet {
 
 export class TextureFactory {
   private readonly cache = new Map<string, THREE.CanvasTexture>();
+  private readonly photorealBuildings = new Map<'house' | 'apartments' | 'commercial' | 'school', PBRTextureSet>();
+
+  public async loadPhotorealBuildingTextures(baseUrl: string): Promise<void> {
+    if (typeof Image === 'undefined') return;
+    const sources: ['house' | 'apartments' | 'commercial' | 'school', string][] = [
+      ['house', `${baseUrl}textures/facade-house.jpg`],
+      ['apartments', `${baseUrl}textures/facade-apartments.jpg`],
+      ['commercial', `${baseUrl}textures/facade-commercial.jpg`],
+      ['school', `${baseUrl}textures/facade-school.jpg`],
+    ];
+
+    const loader = new THREE.ImageLoader();
+    await Promise.all(
+      sources.map(async ([key, url]) => {
+        try {
+          const img = await loader.loadAsync(url);
+          const S = 512;
+          const [canvas, ctx] = this.makeCanvas(S, S);
+          const [rCanvas, rCtx] = this.makeCanvas(S, S);
+          const [emCanvas, emCtx] = this.makeCanvas(S, S);
+          ctx.drawImage(img, 0, 0, S, S);
+          const srcData = ctx.getImageData(0, 0, S, S).data;
+          const rImg = rCtx.createImageData(S, S);
+          const emImg = emCtx.createImageData(S, S);
+          const heightData = new Float32Array(S * S);
+
+          for (let i = 0; i < S * S; i++) {
+            const p = i * 4;
+            const r = srcData[p];
+            const g = srcData[p + 1];
+            const b = srcData[p + 2];
+            const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+            heightData[i] = lum;
+
+            // ガラス窓（暗めまたは発光域）はツルツル、壁はマット
+            const isWarmLit = r > 150 && g > 105 && r - b > 30;
+            const isDarkGlass = lum < 0.24 && b >= r * 0.9;
+            const rough = isWarmLit || isDarkGlass ? 32 : Math.round(180 + lum * 45);
+            rImg.data[p] = rough;
+            rImg.data[p + 1] = rough;
+            rImg.data[p + 2] = rough;
+            rImg.data[p + 3] = 255;
+
+            if (isWarmLit) {
+              emImg.data[p] = Math.round(r * 0.62);
+              emImg.data[p + 1] = Math.round(g * 0.56);
+              emImg.data[p + 2] = Math.round(b * 0.45);
+            } else {
+              emImg.data[p] = 0;
+              emImg.data[p + 1] = 0;
+              emImg.data[p + 2] = 0;
+            }
+            emImg.data[p + 3] = 255;
+          }
+
+          rCtx.putImageData(rImg, 0, 0);
+          emCtx.putImageData(emImg, 0, 0);
+
+          this.photorealBuildings.set(key, {
+            map: this.toTexture(`photo_map_${key}`, canvas, 1, 1, true),
+            normalMap: this.heightToNormalTexture(`photo_norm_${key}`, heightData, S, S, 1.55, 1, 1),
+            roughnessMap: this.toTexture(`photo_rough_${key}`, rCanvas, 1, 1, false),
+            emissiveMap: this.toTexture(`photo_em_${key}`, emCanvas, 1, 1, true),
+          });
+        } catch (err) {
+          console.warn(`実写建物テクスチャ (${url}) の読み込みをスキップしました:`, err);
+        }
+      })
+    );
+  }
 
   private makeCanvas(width: number, height: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
     const canvas = document.createElement('canvas');
@@ -285,6 +355,19 @@ export class TextureFactory {
    * v=0（下）が canvas y=S、v=1（上）が canvas y=0 に対応。
    */
   public getBuildingPBR(kind: Exclude<BuildingCategory, 'station' | 'gas_station'>): PBRTextureSet {
+    const photoKey: 'house' | 'apartments' | 'commercial' | 'school' =
+      kind === 'house'
+        ? 'house'
+        : kind === 'low_apt' || kind === 'apartments'
+          ? 'apartments'
+          : kind === 'commercial'
+            ? 'commercial'
+            : 'school';
+    const photoSet = this.photorealBuildings.get(photoKey);
+    if (photoSet) {
+      return photoSet;
+    }
+
     const mapKey = `real_bldg_map_${kind}`;
     const normKey = `real_bldg_norm_${kind}`;
     const roughKey = `real_bldg_rough_${kind}`;
