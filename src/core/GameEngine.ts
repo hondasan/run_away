@@ -3,6 +3,7 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { ChaserAI } from '../ai/ChaserAI';
 import { ChaserMesh } from '../ai/ChaserMesh';
@@ -12,15 +13,20 @@ import { SnowSystem } from '../effects/SnowSystem';
 import { CollisionSystem } from '../physics/CollisionSystem';
 import { PlayerController } from '../player/PlayerController';
 import {
+  computeGameRank,
   DIFFICULTY_CONFIG,
+  loadGameSettings,
+  recordGameOutcome,
   type Difficulty,
+  type GameSettings,
   type SpawnArea,
   type SumikawaMapData,
   type TrailPoint,
 } from '../types/map';
 import { HudAndScreens } from '../ui/HudAndScreens';
 import { buildBuildings } from '../world/BuildingBuilder';
-import { buildLandmarks } from '../world/LandmarkBuilder';
+import { buildHorrorAtmosphere, type HorrorAtmosphereController } from '../world/HorrorAtmosphereBuilder';
+import { buildLandmarks, type LandmarkController } from '../world/LandmarkBuilder';
 import { MapData } from '../world/MapData';
 import { loadGameAssets } from '../world/ModelAssets';
 import { buildStationAndViaduct, type StationController } from '../world/StationBuilder';
@@ -28,12 +34,53 @@ import { buildStreetProps, type StreetPropsController } from '../world/StreetPro
 import { buildTerrain } from '../world/TerrainBuilder';
 import { TextureFactory } from '../world/TextureFactory';
 
+const HorrorPostShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uTime: { value: 0 },
+    uChromatic: { value: 0.0012 },
+    uGlitch: { value: 0.0 },
+    uVignette: { value: 0.36 },
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform float uChromatic;
+    uniform float uGlitch;
+    uniform float uVignette;
+    varying vec2 vUv;
+    void main() {
+      vec2 uv = vUv;
+      float band = sin(uv.y * 140.0 + uTime * 22.0) * sin(uv.y * 17.0 - uTime * 6.0);
+      uv.x += band * uGlitch * 0.012;
+      vec2 dir = uv - vec2(0.5);
+      float dist = length(dir);
+      vec2 shift = dir * uChromatic * (0.4 + dist * 1.4);
+      float r = texture2D(tDiffuse, uv + shift).r;
+      float g = texture2D(tDiffuse, uv).g;
+      float b = texture2D(tDiffuse, uv - shift).b;
+      vec3 col = vec3(r, g, b);
+      float vig = smoothstep(0.98, 0.25, dist);
+      col *= mix(1.0 - uVignette, 1.0, vig);
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+};
+
 type EnginePhase = 'loading' | 'title' | 'playing' | 'paused' | 'jumpscare' | 'result';
 
 export class GameEngine {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly composer: EffectComposer;
   private readonly bloomPass: UnrealBloomPass;
+  private readonly horrorPass: ShaderPass;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly ui: HudAndScreens;
@@ -45,6 +92,8 @@ export class GameEngine {
   private navGraph!: NavGraph;
   private stationCtrl!: StationController;
   private propsCtrl!: StreetPropsController;
+  private landmarkCtrl!: LandmarkController;
+  private horrorCtrl!: HorrorAtmosphereController;
   private player!: PlayerController;
   private snow: SnowSystem | null = null;
   private skyDome: THREE.Mesh | null = null;
@@ -52,6 +101,8 @@ export class GameEngine {
   private phase: EnginePhase = 'loading';
   private difficulty: Difficulty = 'normal';
   private spawnArea: SpawnArea = 'random';
+  private activeChaserCount = 1;
+  private settings: GameSettings = loadGameSettings();
   private chasers: { ai: ChaserAI; mesh: ChaserMesh }[] = [];
   private chaserGltfAsset: GLTF | null = null;
 
@@ -59,6 +110,12 @@ export class GameEngine {
   private startAddress = '';
   private encounters = 0;
   private hides = 0;
+  private flashHits = 0;
+  private sightBreaks = 0;
+  private distanceMeters = 0;
+  private prevPlayerX = 0;
+  private prevPlayerZ = 0;
+  private cuckooTimer = 0;
   private directorCalmTimer = 0;
   private trailSampleTimer = 0;
   private playerTrail: TrailPoint[] = [];
@@ -78,15 +135,15 @@ export class GameEngine {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.05;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x060b14);
-    this.scene.fog = new THREE.FogExp2(0x09111f, DIFFICULTY_CONFIG.normal.fogDensity);
+    this.scene.background = new THREE.Color(0x040811);
+    this.scene.fog = new THREE.FogExp2(0x060b14, DIFFICULTY_CONFIG.normal.fogDensity * 1.06);
 
     this.camera = new THREE.PerspectiveCamera(71, window.innerWidth / window.innerHeight, 0.12, 320);
 
-    // シネマティック・ポストプロセス（Render -> UnrealBloom -> ToneMap Output）
+    // シネマティック・ポストプロセス（Render -> UnrealBloom -> HorrorPostShader -> Output）
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloomPass = new UnrealBloomPass(
@@ -96,12 +153,14 @@ export class GameEngine {
       0.94
     );
     this.composer.addPass(this.bloomPass);
+    this.horrorPass = new ShaderPass(HorrorPostShader);
+    this.composer.addPass(this.horrorPass);
     this.composer.addPass(new OutputPass());
 
     this.ui = new HudAndScreens(uiRoot, {
-      onStart: (diff, area) => this.startGame(diff, area),
+      onStart: (diff, area, count) => this.startGame(diff, area, count),
       onResume: () => this.resumeFromPause(),
-      onRetry: () => this.startGame(this.difficulty, this.spawnArea),
+      onRetry: () => this.startGame(this.difficulty, this.spawnArea, this.activeChaserCount),
       onBackToTitle: () => this.returnToTitle(),
       onPauseRequest: () => {
         if (this.phase === 'playing') {
@@ -109,6 +168,7 @@ export class GameEngine {
           this.ui.showPause(true);
         }
       },
+      onSettingsChange: (s) => this.applySettings(s),
       onTouchMove: (x, y) => this.player?.setVirtualMove(x, y),
       onTouchLook: (dx, dy) => this.player?.applyLookDelta(dx, dy),
       onTouchSprintChange: (active) => this.player?.setTouchSprint(active),
@@ -144,17 +204,18 @@ export class GameEngine {
 
     this.setupWinterNightSkyAndEnv();
 
-    // 真冬の深夜ライティング（月明かり＋雪面照り返し＋冷たいリムライト）
-    const hemi = new THREE.HemisphereLight(0x5274a8, 0x1a2538, 0.58);
-    const moon = new THREE.DirectionalLight(0xa3c4f5, 0.38);
+    // 真冬の深夜ホラーライティング（冷たい月明かり＋深い青闇）
+    const hemi = new THREE.HemisphereLight(0x3d5c8a, 0x111a29, 0.48);
+    const moon = new THREE.DirectionalLight(0x8ab4eb, 0.32);
     moon.position.set(-95, 130, -70);
     this.scene.add(hemi, moon);
 
     buildTerrain(this.scene, this.mapData, this.textures);
     buildBuildings(this.scene, this.mapData, this.textures, assets.buildingParts);
     this.stationCtrl = buildStationAndViaduct(this.scene, this.mapData, this.collision, this.textures);
-    this.propsCtrl = buildStreetProps(this.scene, this.mapData, this.navGraph, this.textures);
-    buildLandmarks(this.scene, this.mapData, this.navGraph, this.collision, this.textures);
+    this.propsCtrl = buildStreetProps(this.scene, this.mapData, this.navGraph, this.textures, assets.trafficSignal);
+    this.landmarkCtrl = buildLandmarks(this.scene, this.mapData, this.navGraph, this.collision, this.textures);
+    this.horrorCtrl = buildHorrorAtmosphere(this.scene, this.mapData, this.navGraph, this.textures, assets.eerieNpcs);
 
     this.player = new PlayerController(
       this.camera,
@@ -178,6 +239,8 @@ export class GameEngine {
       },
       assets.player
     );
+    this.player.setFlashlightCookie(this.textures.getFlashlightCookieTexture());
+    this.applySettings(this.settings);
 
     this.ui.initMapData(this.mapData);
     this.snow = new SnowSystem(this.scene, this.textures.getSnowParticleTexture(), 3800);
@@ -238,13 +301,25 @@ export class GameEngine {
     pmrem.dispose();
   }
 
-  private startGame(diff: Difficulty, area: SpawnArea): void {
+  private applySettings(settings: GameSettings): void {
+    this.settings = settings;
+    this.sound.setMasterVolume(settings.masterVolume);
+    this.player?.setSensitivityMultiplier(settings.mouseSensitivity);
+    const maxDpr = settings.quality === 'high' ? (this.isTouchCapable ? 1.35 : 1.75) : 1.0;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, maxDpr));
+    this.bloomPass.strength = settings.quality === 'high' ? 0.3 : 0.14;
+    this.horrorPass.enabled = settings.quality === 'high';
+  }
+
+  private startGame(diff: Difficulty, area: SpawnArea, chaserCount: number): void {
     this.sound.init();
+    this.sound.setMasterVolume(this.settings.masterVolume);
     this.difficulty = diff;
     this.spawnArea = area;
+    this.activeChaserCount = Math.max(1, Math.min(5, chaserCount));
     const cfg = DIFFICULTY_CONFIG[diff];
 
-    (this.scene.fog as THREE.FogExp2).density = cfg.fogDensity;
+    (this.scene.fog as THREE.FogExp2).density = cfg.fogDensity * 1.06;
     this.snow?.dispose(this.scene);
     this.snow = new SnowSystem(this.scene, this.textures.getSnowParticleTexture(), cfg.snowCount);
     this.sound.setWindIntensity(diff === 'nightmare' ? 1.0 : diff === 'hard' ? 0.6 : 0.3);
@@ -261,17 +336,26 @@ export class GameEngine {
     const nb = spawnNode.neighbors.length > 0 ? this.navGraph.nodes[spawnNode.neighbors[0]] : null;
     const initialYaw = nb ? Math.atan2(-(nb.x - spawnNode.x), -(nb.z - spawnNode.z)) : Math.random() * Math.PI * 2;
     this.player.spawn(spawnNode.x, spawnNode.z, initialYaw);
+    this.prevPlayerX = spawnNode.x;
+    this.prevPlayerZ = spawnNode.z;
 
     const enemyNodes = this.navGraph.nodes.filter((n) => {
       const dp = Math.hypot(n.x - spawnNode.x, n.z - spawnNode.z);
       const dg = Math.hypot(n.x - goal.x, n.z - goal.z);
-      return dp >= 125 && dp <= 260 && dg >= 35;
+      return dp >= 118 && dp <= 320 && dg >= 35;
     });
 
     const skinPbr = this.textures.getChaserSkinPBR();
-    for (let i = 0; i < cfg.chaserCount; i++) {
-      const pool = enemyNodes.length > 0 ? enemyNodes : this.navGraph.nodes;
+    const spawnedPositions: { x: number; z: number }[] = [];
+    for (let i = 0; i < this.activeChaserCount; i++) {
+      const basePool = enemyNodes.length > 0 ? enemyNodes : this.navGraph.nodes;
+      const spreadPool = basePool.filter((n) =>
+        spawnedPositions.every((p) => Math.hypot(n.x - p.x, n.z - p.z) >= 75)
+      );
+      const pool = spreadPool.length > 0 ? spreadPool : basePool;
       const en = pool[Math.floor(Math.random() * pool.length)];
+      spawnedPositions.push({ x: en.x, z: en.z });
+
       const ai = new ChaserAI(en.x, en.z, this.mapData, this.navGraph, this.collision, cfg);
       const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
       this.scene.add(mesh.group);
@@ -282,6 +366,10 @@ export class GameEngine {
     this.startAddress = this.mapData.getAddressLabel(spawnNode.x, spawnNode.z);
     this.encounters = 0;
     this.hides = 0;
+    this.flashHits = 0;
+    this.sightBreaks = 0;
+    this.distanceMeters = 0;
+    this.cuckooTimer = 0;
     this.directorCalmTimer = 0;
     this.trailSampleTimer = 0;
     this.playerTrail = [{ x: spawnNode.x, z: spawnNode.z }];
@@ -430,10 +518,11 @@ export class GameEngine {
   private handleFlashStrobe(): void {
     this.sound.playFlashStrobe();
     this.ui.triggerScreenFlash();
+    this.player.triggerCameraShake(0.05, 0.25);
 
     const fwdX = -Math.sin(this.player.yaw);
     const fwdZ = -Math.cos(this.player.yaw);
-    let hitAny = false;
+    let hitCount = 0;
 
     for (const c of this.chasers) {
       const dx = c.ai.x - this.player.x;
@@ -452,11 +541,12 @@ export class GameEngine {
       );
       if (hasLos) {
         c.ai.applyStun(2.6);
-        hitAny = true;
+        hitCount++;
       }
     }
 
-    if (hitAny) {
+    if (hitCount > 0) {
+      this.flashHits += hitCount;
       this.sound.playChaserStunned();
       this.ui.showChaseToast('閃光ヒット！鬼がひるんだ！今のうちに距離を取れ！', 'flash', 2.6);
     } else {
@@ -488,6 +578,11 @@ export class GameEngine {
     }
 
     this.player.update(dt, nearestDist, cfg.flickerOnNear);
+    this.distanceMeters += Math.hypot(this.player.x - this.prevPlayerX, this.player.z - this.prevPlayerZ);
+    this.prevPlayerX = this.player.x;
+    this.prevPlayerZ = this.player.z;
+    this.sound.updateBreathPant(dt, this.player.stamina, this.player.isSprinting);
+
     const snap = this.getPlayerSnapshot();
 
     for (const c of this.chasers) {
@@ -495,9 +590,11 @@ export class GameEngine {
       if (c.ai.justSpotted) {
         this.encounters++;
         this.player.triggerAdrenaline(2.0);
+        this.player.triggerCameraShake(0.08, 0.35);
         this.sound.playEncounterStinger();
       }
       if (c.ai.justLostSight) {
+        this.sightBreaks++;
         this.sound.playSightBreakCue();
       }
       c.mesh.update(
@@ -541,6 +638,24 @@ export class GameEngine {
 
     this.propsCtrl.updateLights(this.player.x, this.player.y, this.player.z);
     this.propsCtrl.updateAnimatedProps(this.elapsedSec);
+    this.landmarkCtrl.updateSwings(
+      this.elapsedSec,
+      dt,
+      this.player.x,
+      this.player.z,
+      this.player.yaw,
+      (vol, pan) => this.sound.playSwingCreak(vol, pan)
+    );
+    this.horrorCtrl.update(
+      dt,
+      this.elapsedSec,
+      this.player.x,
+      this.player.y,
+      this.player.z,
+      this.player.yaw,
+      this.player.flashlightOn,
+      (pan) => this.sound.playEerieVanishCue(pan)
+    );
     this.stationCtrl.update(dt, (lvl) => this.sound.playTrainRumble(lvl * 0.6));
     this.snow?.update(
       dt,
@@ -549,6 +664,30 @@ export class GameEngine {
       this.player.z,
       this.difficulty === 'nightmare' ? 2.1 : 1.0
     );
+
+    // 歩行者用音響信号「カッコー」3D音
+    this.cuckooTimer -= dt;
+    if (this.cuckooTimer <= 0) {
+      this.cuckooTimer = 2.4;
+      const sig = this.propsCtrl.getNearestCrossingSignal(this.player.x, this.player.z);
+      if (sig) {
+        const dx = sig.x - this.player.x;
+        const dz = sig.z - this.player.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const rx = Math.cos(this.player.yaw);
+        const rz = -Math.sin(this.player.yaw);
+        const vol = Math.max(0, 1 - d / 44);
+        const pan = (dx * rx + dz * rz) / d;
+        this.sound.playPedestrianCuckoo(vol, pan);
+      }
+    }
+
+    // 恐怖度に応じたポストプロセス（色収差・VHS走査ジッター・周辺減光）
+    const terror = nearestDist < 34 ? Math.max(0, 1 - nearestDist / 34) : 0;
+    this.horrorPass.uniforms.uTime.value = this.elapsedSec;
+    this.horrorPass.uniforms.uChromatic.value = 0.001 + terror * (anyChasing ? 0.0065 : 0.003);
+    this.horrorPass.uniforms.uGlitch.value = anyChasing ? 0.25 + terror * 0.65 : terror * 0.15;
+    this.horrorPass.uniforms.uVignette.value = 0.36 + terror * 0.28;
 
     let pan = 0;
     if (nearestChaser) {
@@ -626,14 +765,29 @@ export class GameEngine {
     }
     this.sound.updateProximity(0.016, false, 999, 0, false);
 
+    const isNewBest = recordGameOutcome(this.difficulty, this.elapsedSec, outcome);
+    const rank = computeGameRank(
+      outcome,
+      this.elapsedSec,
+      this.difficulty,
+      this.activeChaserCount,
+      this.encounters
+    );
+
     this.ui.showResult(
       {
         outcome,
         elapsedSec: this.elapsedSec,
         difficulty: this.difficulty,
+        chaserCount: this.activeChaserCount,
         startAddress: this.startAddress,
         encounters: this.encounters,
         hides: this.hides,
+        flashHits: this.flashHits,
+        sightBreaks: this.sightBreaks,
+        distanceMeters: this.distanceMeters,
+        rank,
+        isNewBest,
         playerTrail: this.playerTrail,
         chaserTrails: this.chaserTrails,
       },

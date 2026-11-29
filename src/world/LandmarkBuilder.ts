@@ -4,9 +4,30 @@ import type { CollisionSystem } from '../physics/CollisionSystem';
 import type { MapData } from './MapData';
 import type { TextureFactory } from './TextureFactory';
 
+export interface LandmarkController {
+  updateSwings(
+    elapsedSec: number,
+    dt: number,
+    playerX: number,
+    playerZ: number,
+    playerYaw: number,
+    onCreak?: (vol: number, pan: number) => void
+  ): void;
+}
+
+interface SwingState {
+  pivot: THREE.Group;
+  x: number;
+  z: number;
+  phase: number;
+  freq: number;
+  amp: number;
+  creakCooldown: number;
+}
+
 /**
  * 澄川の実在する学校（校舎大時計・校門・フェンス・遊具/グラウンド）、
- * 公園（22箇所すべて：遊具・フェンス・札幌市公園看板・街灯）、
+ * 公園（22箇所すべて：遊具・フェンス・札幌市公園看板・街灯・深夜に勝手に揺れるブランコ）、
  * 有名店舗（ENEOSキャノピー・セコマ/セブン等ポールサイン・純連暖簾/提灯・郵便局ポスト・図書館・病院）を専用3D再現する。
  */
 export function buildLandmarks(
@@ -15,11 +36,36 @@ export function buildLandmarks(
   navGraph: NavGraph,
   collision: CollisionSystem,
   textures: TextureFactory
-): void {
+): LandmarkController {
+  const swings: SwingState[] = [];
   buildSchools(scene, mapData, navGraph, textures);
-  buildParks(scene, mapData, navGraph, textures);
+  buildParks(scene, mapData, navGraph, textures, swings);
   buildRealShopsAndFacilities(scene, mapData, navGraph, collision, textures);
   buildRiverBridges(scene, mapData);
+
+  return {
+    updateSwings(elapsedSec, dt, playerX, playerZ, playerYaw, onCreak) {
+      const rightX = Math.cos(playerYaw);
+      const rightZ = -Math.sin(playerYaw);
+      for (const s of swings) {
+        const angle = Math.sin(elapsedSec * s.freq + s.phase) * s.amp;
+        s.pivot.rotation.x = angle;
+
+        s.creakCooldown = Math.max(0, s.creakCooldown - dt);
+        if (onCreak && s.creakCooldown <= 0 && Math.abs(angle) > s.amp * 0.92) {
+          const dx = s.x - playerX;
+          const dz = s.z - playerZ;
+          const d = Math.hypot(dx, dz);
+          if (d < 26) {
+            s.creakCooldown = 2.4 + Math.random() * 1.4;
+            const vol = Math.max(0, 1 - d / 26);
+            const pan = (dx * rightX + dz * rightZ) / (d || 1);
+            onCreak(vol, pan);
+          }
+        }
+      }
+    },
+  };
 }
 
 function findNearestNavPoint(navGraph: NavGraph, x: number, z: number): { x: number; z: number } {
@@ -269,7 +315,8 @@ function buildParks(
   scene: THREE.Scene,
   mapData: MapData,
   navGraph: NavGraph,
-  textures: TextureFactory
+  textures: TextureFactory,
+  swingsOut: SwingState[]
 ): void {
   const { minX, maxX, minZ, maxZ } = mapData.bounds;
   const woodMat = new THREE.MeshStandardMaterial({ color: 0x6b4730, roughness: 0.85 });
@@ -373,14 +420,27 @@ function buildParks(
         swing.add(leg);
       }
     }
-    for (const seatX of [-0.55, 0.55]) {
+    for (const [sIdx, seatX] of [-0.55, 0.55].entries()) {
+      const pivot = new THREE.Group();
+      pivot.position.set(seatX, 2.4, 0);
       const seat = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.06, 0.22), redPaintMat);
-      seat.position.set(seatX, 0.6, 0);
+      seat.position.set(0, -1.8, 0);
       const chainL = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 1.8, 4), steelMat);
-      chainL.position.set(seatX - 0.16, 1.5, 0);
+      chainL.position.set(-0.16, -0.9, 0);
       const chainR = chainL.clone();
-      chainR.position.x = seatX + 0.16;
-      swing.add(seat, chainL, chainR);
+      chainR.position.x = 0.16;
+      pivot.add(seat, chainL, chainR);
+      swing.add(pivot);
+
+      swingsOut.push({
+        pivot,
+        x: cx - 4.2 + seatX,
+        z: cz - 2.5,
+        phase: idx * 1.1 + sIdx * 0.85,
+        freq: sIdx === 0 ? 1.45 : 1.18,
+        amp: sIdx === 0 ? 0.24 : 0.14,
+        creakCooldown: 1.0,
+      });
     }
     parkProps.add(swing);
 

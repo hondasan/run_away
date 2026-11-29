@@ -1292,4 +1292,177 @@ export class TextureFactory {
     tex.wrapT = THREE.ClampToEdgeWrapping;
     return tex;
   }
+
+  public getWindowWatcherTexture(): THREE.CanvasTexture {
+    const key = 'window_watcher';
+    if (this.cache.has(key)) return this.cache.get(key)!;
+    const [canvas, ctx] = this.makeCanvas(128, 160);
+
+    // 淡く暖色灯りが透ける窓ガラス越しシルエット
+    const bg = ctx.createRadialGradient(64, 72, 10, 64, 80, 90);
+    bg.addColorStop(0, 'rgba(255, 204, 130, 0.72)');
+    bg.addColorStop(0.6, 'rgba(130, 92, 48, 0.55)');
+    bg.addColorStop(1, 'rgba(20, 26, 36, 0.78)');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 128, 160);
+
+    // じっと外を見つめるリアル人影（肩・首・頭部）
+    ctx.fillStyle = 'rgba(8, 10, 16, 0.94)';
+    ctx.beginPath();
+    ctx.ellipse(64, 152, 46, 44, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(54, 86, 20, 32);
+    ctx.beginPath();
+    ctx.ellipse(64, 66, 20, 26, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // カーテンの縁
+    ctx.fillStyle = 'rgba(14, 18, 28, 0.65)';
+    ctx.fillRect(0, 0, 16, 160);
+    ctx.fillRect(112, 0, 16, 160);
+
+    // かすかに光を反射する双眸
+    ctx.fillStyle = 'rgba(220, 232, 255, 0.85)';
+    ctx.fillRect(55, 62, 4, 2);
+    ctx.fillRect(69, 62, 4, 2);
+
+    const tex = this.toTexture(key, canvas, 1, 1);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    return tex;
+  }
+
+  public getPedSignalTexture(kind: 'red' | 'green'): THREE.CanvasTexture {
+    const key = `ped_signal_${kind}`;
+    if (this.cache.has(key)) return this.cache.get(key)!;
+    const [canvas, ctx] = this.makeCanvas(128, 128);
+    ctx.fillStyle = '#0a0d12';
+    ctx.fillRect(0, 0, 128, 128);
+
+    ctx.fillStyle = kind === 'red' ? '#ff3b30' : '#10e898';
+    // 頭部
+    ctx.beginPath();
+    ctx.arc(64, 30, 11, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (kind === 'red') {
+      ctx.fillRect(52, 44, 24, 36);
+      ctx.fillRect(42, 46, 8, 30);
+      ctx.fillRect(78, 46, 8, 30);
+      ctx.fillRect(53, 80, 9, 34);
+      ctx.fillRect(66, 80, 9, 34);
+    } else {
+      ctx.fillRect(54, 44, 20, 34);
+      ctx.save();
+      ctx.translate(64, 54);
+      ctx.rotate(-0.45);
+      ctx.fillRect(-20, -4, 18, 7);
+      ctx.restore();
+      ctx.save();
+      ctx.translate(64, 54);
+      ctx.rotate(0.5);
+      ctx.fillRect(4, -4, 18, 7);
+      ctx.restore();
+      ctx.save();
+      ctx.translate(60, 78);
+      ctx.rotate(0.38);
+      ctx.fillRect(-5, 0, 9, 36);
+      ctx.restore();
+      ctx.save();
+      ctx.translate(68, 78);
+      ctx.rotate(-0.45);
+      ctx.fillRect(-4, 0, 9, 36);
+      ctx.restore();
+    }
+
+    const tex = this.toTexture(key, canvas, 1, 1);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    return tex;
+  }
+
+  public getEeriePosterTexture(variant: number): THREE.CanvasTexture {
+    const idx = ((variant % 4) + 4) % 4;
+    const key = `eerie_poster_${idx}`;
+    if (this.cache.has(key)) return this.cache.get(key)!;
+    const [canvas, ctx] = this.makeCanvas(128, 192);
+
+    ctx.fillStyle = '#c8c3b4';
+    ctx.fillRect(0, 0, 128, 192);
+    // 雨染み＆古い紙汚れ
+    ctx.fillStyle = 'rgba(40, 34, 28, 0.24)';
+    ctx.fillRect(0, 0, 128, 22);
+    ctx.fillRect(0, 158, 128, 34);
+    ctx.strokeStyle = '#2b2520';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(6, 6, 116, 180);
+
+    const linesList = [
+      ['見ないで', '振り返るな'],
+      ['夜中に', '出歩くな'],
+      ['後ろに', 'いる'],
+      ['澄川駅には', '戻れない'],
+    ];
+    const lines = linesList[idx];
+    ctx.fillStyle = idx === 2 ? '#7f1d1d' : '#18181b';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 26px serif';
+    ctx.fillText(lines[0], 64, 72);
+    ctx.font = 'bold 22px serif';
+    ctx.fillText(lines[1], 64, 116);
+
+    const tex = this.toTexture(key, canvas, 1, 1);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    return tex;
+  }
+
+  public getSnowFootprintTexture(): THREE.CanvasTexture {
+    const key = 'snow_footprint';
+    if (this.cache.has(key)) return this.cache.get(key)!;
+    const [canvas, ctx] = this.makeCanvas(128, 256);
+    ctx.clearRect(0, 0, 128, 256);
+
+    const drawFoot = (cx: number, cy: number) => {
+      const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 22);
+      grad.addColorStop(0, 'rgba(18, 28, 46, 0.82)');
+      grad.addColorStop(0.65, 'rgba(32, 46, 72, 0.55)');
+      grad.addColorStop(1, 'rgba(40, 56, 84, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, 12, 24, 0, 0, Math.PI * 2);
+      ctx.fill();
+    };
+    drawFoot(42, 64);
+    drawFoot(86, 192);
+
+    const tex = this.toTexture(key, canvas, 1, 1);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    return tex;
+  }
+
+  public getFlashlightCookieTexture(): THREE.CanvasTexture {
+    const key = 'flashlight_cookie';
+    if (this.cache.has(key)) return this.cache.get(key)!;
+    const [canvas, ctx] = this.makeCanvas(256, 256);
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, 256, 256);
+
+    const grad = ctx.createRadialGradient(128, 128, 6, 128, 128, 124);
+    grad.addColorStop(0.0, 'rgba(255, 252, 240, 1.0)');
+    grad.addColorStop(0.28, 'rgba(248, 242, 220, 0.85)');
+    grad.addColorStop(0.55, 'rgba(210, 220, 238, 0.42)');
+    grad.addColorStop(0.76, 'rgba(235, 240, 255, 0.52)');
+    grad.addColorStop(0.84, 'rgba(160, 180, 215, 0.16)');
+    grad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 256, 256);
+
+    const tex = this.toTexture(key, canvas, 1, 1);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    return tex;
+  }
 }

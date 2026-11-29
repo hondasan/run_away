@@ -1,7 +1,11 @@
 import {
   DIFFICULTY_CONFIG,
+  loadBestRecord,
+  loadGameSettings,
+  saveGameSettings,
   type Difficulty,
   type GameResult,
+  type GameSettings,
   type LocationContext,
   type SpawnArea,
 } from '../types/map';
@@ -10,11 +14,12 @@ import type { MapData } from '../world/MapData';
 export type MapViewMode = 'mini' | 'full' | 'hidden';
 
 export interface UiHandlers {
-  onStart: (difficulty: Difficulty, area: SpawnArea) => void;
+  onStart: (difficulty: Difficulty, area: SpawnArea, chaserCount: number) => void;
   onResume: () => void;
   onRetry: () => void;
   onBackToTitle: () => void;
   onPauseRequest: () => void;
+  onSettingsChange?: (settings: GameSettings) => void;
   onTouchMove: (x: number, y: number) => void;
   onTouchLook: (dx: number, dy: number) => void;
   onTouchSprintChange: (active: boolean) => void;
@@ -29,11 +34,15 @@ export class HudAndScreens {
   private readonly root: HTMLElement;
   private selectedDifficulty: Difficulty = 'normal';
   private selectedArea: SpawnArea = 'random';
+  private selectedChaserCount = 1;
+  private settings: GameSettings = loadGameSettings();
   private mapViewMode: MapViewMode = 'mini';
 
   private loadingScreen!: HTMLElement;
   private loadingText!: HTMLElement;
   private titleScreen!: HTMLElement;
+  private bestSummaryEl!: HTMLElement;
+  private settingsModalEl!: HTMLElement;
   private pauseScreen!: HTMLElement;
   private resultScreen!: HTMLElement;
   private hudLayer!: HTMLElement;
@@ -42,6 +51,7 @@ export class HudAndScreens {
   private hideFrameEl!: HTMLElement;
   private flashOverlayEl!: HTMLElement;
   private chaseStatusEl!: HTMLElement;
+  private cinematicIntroEl!: HTMLElement;
   private spawnBannerEl!: HTMLElement;
   private spawnAddrEl!: HTMLElement;
   private promptEl!: HTMLElement;
@@ -62,6 +72,7 @@ export class HudAndScreens {
 
   private resultTitleEl!: HTMLElement;
   private resultSubEl!: HTMLElement;
+  private resultRankEl!: HTMLElement;
   private resultStatsEl!: HTMLElement;
   private resultCanvas!: HTMLCanvasElement;
 
@@ -80,6 +91,7 @@ export class HudAndScreens {
   private baseMapCanvas: HTMLCanvasElement | null = null;
   private mapDataRef: MapData | null = null;
   private bannerTimer = 0;
+  private introTimer = 0;
   private chaseToastTimer = 0;
   private chaseToastText = '';
   private chaseToastTone: 'danger' | 'safe' | 'flash' = 'danger';
@@ -115,12 +127,16 @@ export class HudAndScreens {
 
       <div id="title-screen" class="screen-overlay hidden">
         <div class="title-card">
-          <div class="title-badge">SAPPORO MINAMI-KU / SUMIKAWA 1-6 &amp; SUMIKAWA 5-JO</div>
+          <div class="title-top-row">
+            <div class="title-badge">SAPPORO MINAMI-KU / SUMIKAWA 1-6 &amp; SUMIKAWA 5-JO</div>
+            <button id="open-settings-btn" class="icon-btn">⚙ 設定</button>
+          </div>
           <h1 class="title-heading">SUMIKAWA ESCAPE</h1>
           <p class="title-sub">
             真冬の深夜、雪の降る札幌市南区・澄川（澄川5条エリアまで実測再現）。<br>
             実測地図・方位コンパス・街の看板を頼りに、「青い追跡者」から逃げ切って<strong>澄川駅</strong>へ辿り着け。
           </p>
+          <div id="best-summary" class="best-summary"></div>
 
           <div class="area-selector">
             <button class="area-btn active" data-area="random">澄川全域（ランダム）</button>
@@ -129,6 +145,18 @@ export class HudAndScreens {
           </div>
 
           <div class="difficulty-grid">${diffs}</div>
+
+          <div class="chaser-count-row">
+            <span class="chaser-count-label">追跡者の数</span>
+            <div class="chaser-count-btns">
+              ${[1, 2, 3, 4, 5]
+                .map(
+                  (n) =>
+                    `<button class="count-btn ${n === this.selectedChaserCount ? 'active' : ''}" data-count="${n}">${n}体</button>`
+                )
+                .join('')}
+            </div>
+          </div>
 
           <div class="controls-box">
             <div class="ctrl-item"><kbd>WASD</kbd> 移動 / マウスで視点</div>
@@ -198,6 +226,11 @@ export class HudAndScreens {
           <div class="spawn-goal-hint">澄川駅を目指せ（右上の澄川マップ・上部コンパスで方角確認）</div>
         </div>
 
+        <div id="cinematic-intro" class="cinematic-intro hidden">
+          <div class="intro-time">202X年1月 午前 02:14 ― 札幌市南区 澄川</div>
+          <div class="intro-line">終電を逃した。雪の夜道で、誰かがこちらを見ている……</div>
+        </div>
+
         <div id="hud-prompt" class="hud-prompt hidden"></div>
 
         <div id="hud-bottom-left" class="hud-bottom-left"></div>
@@ -212,17 +245,45 @@ export class HudAndScreens {
           <p style="margin-top: 8px; font-size: 13px; color: #9cb2ce;">画面クリックでマウス操作に戻ります</p>
           <div class="pause-actions">
             <button id="resume-btn" class="primary-btn" style="margin-top: 8px;">逃走を再開する</button>
+            <button id="pause-settings-btn" class="secondary-btn">⚙ 設定（音量・感度・画質）</button>
             <button id="pause-retry-btn" class="secondary-btn">別地点からリトライ</button>
             <button id="pause-title-btn" class="secondary-btn">タイトルへ戻る</button>
           </div>
         </div>
       </div>
 
+      <div id="settings-modal" class="screen-overlay hidden" style="z-index: 40;">
+        <div class="settings-card">
+          <h2 style="font-size: 20px; letter-spacing: 0.08em;">設定</h2>
+          <div class="setting-row">
+            <label for="set-vol">マスター音量：<span id="set-vol-val">${Math.round(this.settings.masterVolume * 100)}%</span></label>
+            <input id="set-vol" type="range" min="0" max="100" value="${Math.round(this.settings.masterVolume * 100)}" />
+          </div>
+          <div class="setting-row">
+            <label for="set-sens">視点感度：<span id="set-sens-val">${this.settings.mouseSensitivity.toFixed(1)}x</span></label>
+            <input id="set-sens" type="range" min="40" max="220" value="${Math.round(this.settings.mouseSensitivity * 100)}" />
+          </div>
+          <div class="setting-row">
+            <span>グラフィック品質</span>
+            <div class="qual-btns">
+              <button id="set-qual-high" class="count-btn ${this.settings.quality === 'high' ? 'active' : ''}">高（ポスト処理ON）</button>
+              <button id="set-qual-med" class="count-btn ${this.settings.quality === 'medium' ? 'active' : ''}">標準（軽量）</button>
+            </div>
+          </div>
+          <button id="close-settings-btn" class="primary-btn" style="margin-top: 16px;">閉じる</button>
+        </div>
+      </div>
+
       <div id="result-screen" class="screen-overlay hidden">
         <div class="result-card">
           <div>
-            <div id="result-title" class="result-title"></div>
-            <div id="result-sub" style="margin-top: 6px; font-size: 13px; color: #9cb2ce;"></div>
+            <div class="result-head-row">
+              <div>
+                <div id="result-title" class="result-title"></div>
+                <div id="result-sub" style="margin-top: 6px; font-size: 13px; color: #9cb2ce;"></div>
+              </div>
+              <div id="result-rank" class="result-rank-badge">A</div>
+            </div>
             <div id="result-stats" class="result-stats"></div>
             <div class="result-actions">
               <button id="retry-btn" class="primary-btn" style="margin-top: 0; flex: 1;">もう一度逃げる</button>
@@ -244,6 +305,8 @@ export class HudAndScreens {
     this.loadingScreen = this.root.querySelector('#loading-screen')!;
     this.loadingText = this.root.querySelector('#loading-text')!;
     this.titleScreen = this.root.querySelector('#title-screen')!;
+    this.bestSummaryEl = this.root.querySelector('#best-summary')!;
+    this.settingsModalEl = this.root.querySelector('#settings-modal')!;
     this.pauseScreen = this.root.querySelector('#pause-screen')!;
     this.resultScreen = this.root.querySelector('#result-screen')!;
     this.hudLayer = this.root.querySelector('#hud-layer')!;
@@ -252,6 +315,7 @@ export class HudAndScreens {
     this.hideFrameEl = this.root.querySelector('#hide-frame')!;
     this.flashOverlayEl = this.root.querySelector('#flash-overlay')!;
     this.chaseStatusEl = this.root.querySelector('#chase-status')!;
+    this.cinematicIntroEl = this.root.querySelector('#cinematic-intro')!;
     this.spawnBannerEl = this.root.querySelector('#spawn-banner')!;
     this.spawnAddrEl = this.root.querySelector('#spawn-addr')!;
     this.promptEl = this.root.querySelector('#hud-prompt')!;
@@ -271,6 +335,7 @@ export class HudAndScreens {
 
     this.resultTitleEl = this.root.querySelector('#result-title')!;
     this.resultSubEl = this.root.querySelector('#result-sub')!;
+    this.resultRankEl = this.root.querySelector('#result-rank')!;
     this.resultStatsEl = this.root.querySelector('#result-stats')!;
     this.resultCanvas = this.root.querySelector('#result-map-canvas')!;
 
@@ -308,17 +373,95 @@ export class HudAndScreens {
         this.selectedDifficulty = diff;
         this.root.querySelectorAll('.diff-btn').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
+        this.selectedChaserCount = DIFFICULTY_CONFIG[diff].chaserCount;
+        this.syncChaserCountButtons();
       });
     });
 
+    this.root.querySelectorAll('.chaser-count-btns .count-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cnt = Number((btn as HTMLElement).dataset.count || 1);
+        this.selectedChaserCount = Math.max(1, Math.min(5, cnt));
+        this.syncChaserCountButtons();
+      });
+    });
+
+    const volInput = this.root.querySelector('#set-vol') as HTMLInputElement;
+    const volLabel = this.root.querySelector('#set-vol-val')!;
+    const sensInput = this.root.querySelector('#set-sens') as HTMLInputElement;
+    const sensLabel = this.root.querySelector('#set-sens-val')!;
+    const qualHighBtn = this.root.querySelector('#set-qual-high')!;
+    const qualMedBtn = this.root.querySelector('#set-qual-med')!;
+
+    const emitSettings = () => {
+      saveGameSettings(this.settings);
+      handlers.onSettingsChange?.({ ...this.settings });
+    };
+
+    volInput.addEventListener('input', () => {
+      this.settings.masterVolume = Number(volInput.value) / 100;
+      volLabel.textContent = `${volInput.value}%`;
+      emitSettings();
+    });
+    sensInput.addEventListener('input', () => {
+      this.settings.mouseSensitivity = Number(sensInput.value) / 100;
+      sensLabel.textContent = `${this.settings.mouseSensitivity.toFixed(1)}x`;
+      emitSettings();
+    });
+    qualHighBtn.addEventListener('click', () => {
+      this.settings.quality = 'high';
+      qualHighBtn.classList.add('active');
+      qualMedBtn.classList.remove('active');
+      emitSettings();
+    });
+    qualMedBtn.addEventListener('click', () => {
+      this.settings.quality = 'medium';
+      qualMedBtn.classList.add('active');
+      qualHighBtn.classList.remove('active');
+      emitSettings();
+    });
+
+    this.root.querySelector('#open-settings-btn')!.addEventListener('click', () => {
+      this.settingsModalEl.classList.remove('hidden');
+    });
+    this.root.querySelector('#pause-settings-btn')!.addEventListener('click', () => {
+      this.settingsModalEl.classList.remove('hidden');
+    });
+    this.root.querySelector('#close-settings-btn')!.addEventListener('click', () => {
+      this.settingsModalEl.classList.add('hidden');
+    });
+
     this.root.querySelector('#start-btn')!.addEventListener('click', () => {
-      handlers.onStart(this.selectedDifficulty, this.selectedArea);
+      handlers.onStart(this.selectedDifficulty, this.selectedArea, this.selectedChaserCount);
     });
     this.root.querySelector('#resume-btn')!.addEventListener('click', () => handlers.onResume());
     this.root.querySelector('#pause-retry-btn')!.addEventListener('click', () => handlers.onRetry());
     this.root.querySelector('#pause-title-btn')!.addEventListener('click', () => handlers.onBackToTitle());
     this.root.querySelector('#retry-btn')!.addEventListener('click', () => handlers.onRetry());
     this.root.querySelector('#title-btn')!.addEventListener('click', () => handlers.onBackToTitle());
+
+    this.refreshBestSummary();
+  }
+
+  private syncChaserCountButtons(): void {
+    this.root.querySelectorAll('.chaser-count-btns .count-btn').forEach((btn) => {
+      const cnt = Number((btn as HTMLElement).dataset.count || 1);
+      btn.classList.toggle('active', cnt === this.selectedChaserCount);
+    });
+  }
+
+  private refreshBestSummary(): void {
+    const rec = loadBestRecord();
+    const parts: string[] = [`累計脱出: ${rec.totalClears}回`];
+    (['normal', 'hard', 'nightmare'] as Difficulty[]).forEach((d) => {
+      const t = rec.bestTimes[d];
+      if (t !== undefined) {
+        const m = Math.floor(t / 60);
+        const s = (t % 60).toFixed(1).padStart(4, '0');
+        parts.push(`${DIFFICULTY_CONFIG[d].label}最速: ${m}:${s}`);
+      }
+    });
+    this.bestSummaryEl.textContent = parts.join(' ／ ');
   }
 
   public initMapData(mapData: MapData): void {
@@ -347,7 +490,9 @@ export class HudAndScreens {
     this.loadingScreen.classList.add('hidden');
     this.pauseScreen.classList.add('hidden');
     this.resultScreen.classList.add('hidden');
+    this.settingsModalEl.classList.add('hidden');
     this.hudLayer.classList.add('hidden');
+    this.refreshBestSummary();
     this.titleScreen.classList.remove('hidden');
   }
 
@@ -357,15 +502,20 @@ export class HudAndScreens {
     this.titleScreen.classList.add('hidden');
     this.pauseScreen.classList.add('hidden');
     this.resultScreen.classList.add('hidden');
+    this.settingsModalEl.classList.add('hidden');
     this.hudLayer.classList.remove('hidden');
     this.mapViewMode = 'mini';
     this.syncMapVisibility();
     this.syncTouchUiVisibility();
 
+    this.cinematicIntroEl.classList.remove('hidden');
+    this.cinematicIntroEl.style.opacity = '1';
+    this.introTimer = 3.5;
+
     this.spawnAddrEl.textContent = `現在地：札幌市${startAddress}`;
     this.spawnBannerEl.classList.remove('hidden');
     this.spawnBannerEl.style.opacity = '1';
-    this.bannerTimer = 4.2;
+    this.bannerTimer = 4.6;
   }
 
   public showPause(visible: boolean): void {
@@ -614,6 +764,16 @@ export class HudAndScreens {
 
     if (this.chaseToastTimer > 0) {
       this.chaseToastTimer = Math.max(0, this.chaseToastTimer - dt);
+    }
+
+    if (this.introTimer > 0) {
+      this.introTimer -= dt;
+      if (this.introTimer <= 0.9) {
+        this.cinematicIntroEl.style.opacity = String(Math.max(0, this.introTimer / 0.9));
+      }
+      if (this.introTimer <= 0) {
+        this.cinematicIntroEl.classList.add('hidden');
+      }
     }
 
     if (this.bannerTimer > 0) {
@@ -1030,12 +1190,16 @@ export class HudAndScreens {
 
     const mins = Math.floor(result.elapsedSec / 60);
     const secs = (result.elapsedSec % 60).toFixed(1).padStart(4, '0');
+    const newBadge = result.isNewBest ? `<span class="new-best-pill">NEW RECORD!</span>` : '';
+
+    this.resultRankEl.textContent = result.outcome === 'escaped' ? result.rank : 'F';
+    this.resultRankEl.className = `result-rank-badge ${result.outcome === 'escaped' ? `rank-${result.rank}` : ''}`;
 
     this.resultStatsEl.innerHTML = `
-      <div>難易度：<strong>${DIFFICULTY_CONFIG[result.difficulty].label}</strong></div>
-      <div>タイム：<strong>${mins}:${secs}</strong></div>
+      <div>難易度：<strong>${DIFFICULTY_CONFIG[result.difficulty].label}</strong> ／ 追跡者：<strong>${result.chaserCount}体</strong></div>
+      <div>タイム：<strong>${mins}:${secs}</strong>${newBadge} ／ 移動距離：<strong>${Math.round(result.distanceMeters)}m</strong></div>
       <div>スタート地点：<strong>札幌市${result.startAddress}</strong></div>
-      <div>遭遇回数：<strong>${result.encounters} 回</strong> ／ 隠れた回数：<strong>${result.hides} 回</strong></div>
+      <div>遭遇：<strong>${result.encounters}回</strong> ／ 見失わせ：<strong>${result.sightBreaks}回</strong> ／ 閃光ヒット：<strong>${result.flashHits}回</strong> ／ 隠れた回数：<strong>${result.hides}回</strong></div>
     `;
 
     this.drawResultTrailMap(result, mapData);

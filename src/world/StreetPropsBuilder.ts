@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { NavGraph } from '../ai/NavGraph';
 import type { HidingSpotData, HidingSpotKind } from '../types/map';
 import type { MapData } from './MapData';
@@ -8,6 +9,7 @@ export interface StreetPropsController {
   hidingSpots: HidingSpotData[];
   updateLights(playerX: number, playerY: number, playerZ: number): void;
   updateAnimatedProps(elapsedSec: number): void;
+  getNearestCrossingSignal(playerX: number, playerZ: number): { x: number; z: number } | null;
 }
 
 interface StreetLightPos {
@@ -15,13 +17,17 @@ interface StreetLightPos {
   y: number;
   z: number;
   isMain: boolean;
+  faulty: boolean;
+  seed: number;
+  instIdx: number;
 }
 
 export function buildStreetProps(
   scene: THREE.Scene,
   mapData: MapData,
   navGraph: NavGraph,
-  textures: TextureFactory
+  textures: TextureFactory,
+  trafficSignalGltf?: GLTF | null
 ): StreetPropsController {
   const goal = mapData.getGoalPosition();
   const { minX, maxX, minZ, maxZ } = mapData.bounds;
@@ -62,14 +68,20 @@ export function buildStreetProps(
         placedLightCells.add(cellKey);
 
         const py = mapData.getElevation(px, pz);
+        const instIdx = lightPositions.length;
+        const faulty = instIdx % 8 === 3;
         lightPositions.push({ x: px, y: py, z: pz, yaw, isMain });
-        streetLights.push({ x: px, y: py + 5.65, z: pz, isMain });
+        streetLights.push({ x: px, y: py + 5.65, z: pz, isMain, faulty, seed: instIdx * 1.73, instIdx });
         if (lightPositions.length >= 380) break;
       }
       if (lightPositions.length >= 380) break;
     }
     if (lightPositions.length >= 380) break;
   }
+
+  let lampInst: THREE.InstancedMesh | null = null;
+  let haloInst: THREE.InstancedMesh | null = null;
+  const faultyLights = streetLights.filter((sl) => sl.faulty);
 
   if (lightPositions.length > 0) {
     const poleGeo = new THREE.CylinderGeometry(0.075, 0.11, 5.9, 6);
@@ -78,7 +90,7 @@ export function buildStreetProps(
 
     const lampGeo = new THREE.BoxGeometry(0.75, 0.16, 0.36);
     const lampMat = new THREE.MeshBasicMaterial({ color: 0xffe8bf });
-    const lampInst = new THREE.InstancedMesh(lampGeo, lampMat, lightPositions.length);
+    lampInst = new THREE.InstancedMesh(lampGeo, lampMat, lightPositions.length);
 
     const haloGeo = new THREE.PlaneGeometry(3.8, 3.8);
     const haloMat = new THREE.MeshBasicMaterial({
@@ -89,9 +101,10 @@ export function buildStreetProps(
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
     });
-    const haloInst = new THREE.InstancedMesh(haloGeo, haloMat, lightPositions.length);
+    haloInst = new THREE.InstancedMesh(haloGeo, haloMat, lightPositions.length);
 
     const dummy = new THREE.Object3D();
+    const whiteCol = new THREE.Color(0xffffff);
     lightPositions.forEach((lp, idx) => {
       dummy.position.set(lp.x, lp.y + 2.95, lp.z);
       dummy.rotation.set(0, lp.yaw, 0);
@@ -101,13 +114,17 @@ export function buildStreetProps(
 
       dummy.position.set(lp.x, lp.y + 5.8, lp.z);
       dummy.updateMatrix();
-      lampInst.setMatrixAt(idx, dummy.matrix);
+      lampInst!.setMatrixAt(idx, dummy.matrix);
+      lampInst!.setColorAt(idx, whiteCol);
 
       dummy.position.set(lp.x, lp.y + 5.75, lp.z);
       dummy.rotation.set(0, lp.yaw, 0);
       dummy.updateMatrix();
-      haloInst.setMatrixAt(idx, dummy.matrix);
+      haloInst!.setMatrixAt(idx, dummy.matrix);
+      haloInst!.setColorAt(idx, whiteCol);
     });
+    if (lampInst.instanceColor) lampInst.instanceColor.needsUpdate = true;
+    if (haloInst.instanceColor) haloInst.instanceColor.needsUpdate = true;
     scene.add(poleInst, lampInst, haloInst);
   }
 
@@ -361,11 +378,23 @@ export function buildStreetProps(
     });
   }
 
-  // 7. 札幌仕様・縦型LED信号機＋横断歩道＋通り名プレート＋バス停＋ガードレール・排雪・住宅カーポート
-  const updateTrafficSignals = buildTrafficLightsAndCrosswalks(scene, mapData, textures, inSafeBounds);
+  // 7. 札幌仕様・Blender縦型LED信号機（約45箇所）＋横断歩道＋通り名＋バス停＋ガードレール・排雪・住宅カーポート
+  const signalSys = buildTrafficLightsAndCrosswalks(scene, mapData, textures, inSafeBounds, trafficSignalGltf);
   buildBusStops(scene, mapData, textures, inSafeBounds);
   buildGuardrailsAndSnowbanks(scene, mapData, inSafeBounds);
   buildResidentialDetails(scene, mapData, inSafeBounds);
+
+  let latestElapsed = 0;
+  const flickerCol = new THREE.Color();
+
+  const getFaultFactor = (sl: StreetLightPos, t: number): number => {
+    if (!sl.faulty) return 1.0;
+    const wave = Math.sin(t * 17.3 + sl.seed) * Math.sin(t * 5.7 + sl.seed * 1.9);
+    const burst = Math.sin(t * 2.1 + sl.seed * 0.7);
+    if (burst > 0.35 && wave > 0.1) return 0.1;
+    if (wave > 0.62) return 0.25;
+    return 1.0;
+  };
 
   return {
     hidingSpots,
@@ -383,16 +412,40 @@ export function buildStreetProps(
         const pl = lightPool[k];
         if (k < nearest.length) {
           const sl = streetLights[nearest[k].idx];
+          const flicker = getFaultFactor(sl, latestElapsed);
           pl.position.set(sl.x, sl.y, sl.z);
           pl.color.setHex(sl.isMain ? 0xffe4bd : 0xd0e4ff);
-          pl.intensity = sl.isMain ? 34 : 22;
+          pl.intensity = (sl.isMain ? 32 : 20) * flicker;
         } else {
           pl.intensity = 0;
         }
       }
     },
     updateAnimatedProps(elapsedSec: number) {
-      updateTrafficSignals(elapsedSec);
+      latestElapsed = elapsedSec;
+      signalSys.update(elapsedSec);
+      if (lampInst && haloInst && faultyLights.length > 0) {
+        for (const sl of faultyLights) {
+          const f = getFaultFactor(sl, elapsedSec);
+          flickerCol.setRGB(f, f, f);
+          lampInst.setColorAt(sl.instIdx, flickerCol);
+          haloInst.setColorAt(sl.instIdx, flickerCol);
+        }
+        if (lampInst.instanceColor) lampInst.instanceColor.needsUpdate = true;
+        if (haloInst.instanceColor) haloInst.instanceColor.needsUpdate = true;
+      }
+    },
+    getNearestCrossingSignal(playerX: number, playerZ: number) {
+      let best: { x: number; z: number } | null = null;
+      let bestDist = 44;
+      for (const s of signalSys.cuckooSpots) {
+        const d = Math.hypot(s.x - playerX, s.z - playerZ);
+        if (d < bestDist) {
+          bestDist = d;
+          best = s;
+        }
+      }
+      return best;
     },
   };
 }
@@ -635,55 +688,65 @@ function buildParkedSnowCars(
 }
 
 /**
- * 札幌の冬仕様・縦型LED信号機＆横断歩道＆通り名標識を主要交差点に配置する。
+ * 札幌の冬仕様・Blender製縦型LED信号機（約45交差点）＆深夜点滅信号＆横断歩道＆通り名標識を配置する。
  */
 function buildTrafficLightsAndCrosswalks(
   scene: THREE.Scene,
   mapData: MapData,
   textures: TextureFactory,
-  inSafeBounds: (x: number, z: number, pad?: number) => boolean
-): (elapsedSec: number) => void {
+  inSafeBounds: (x: number, z: number, pad?: number) => boolean,
+  trafficSignalGltf?: GLTF | null
+): { update: (elapsedSec: number) => void; cuckooSpots: { x: number; z: number }[] } {
   const majorIntersections = mapData.raw.navNodes.filter(
     (n) =>
-      n.neighbors.length >= 3 &&
-      (n.roadType === 'primary' || n.roadType === 'secondary' || n.roadType === 'tertiary') &&
-      inSafeBounds(n.x, n.z, 32)
+      inSafeBounds(n.x, n.z, 30) &&
+      (((n.roadType === 'primary' || n.roadType === 'secondary' || n.roadType === 'tertiary') &&
+        n.neighbors.length >= 3) ||
+        n.neighbors.length >= 4)
   );
 
-  const selected: { x: number; z: number; yaw: number; roadName: string }[] = [];
+  const selected: { x: number; z: number; yaw: number; roadName: string; isFlashing: boolean; isMain: boolean }[] = [];
   for (const n of majorIntersections) {
-    if (selected.some((s) => Math.hypot(s.x - n.x, s.z - n.z) < 75)) continue;
+    if (selected.some((s) => Math.hypot(s.x - n.x, s.z - n.z) < 52)) continue;
     const nb = mapData.raw.navNodes[n.neighbors[0]];
     const yaw = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
     const ctx = mapData.getLocationContext(n.x, n.z);
-    selected.push({ x: n.x, z: n.z, yaw, roadName: ctx.nearestRoad });
-    if (selected.length >= 22) break;
+    const isMain = n.roadType === 'primary' || n.roadType === 'secondary';
+    const isFlashing = !isMain && selected.length % 2 === 1;
+    selected.push({ x: n.x, z: n.z, yaw, roadName: ctx.nearestRoad, isFlashing, isMain });
+    if (selected.length >= 45) break;
   }
 
-  if (selected.length === 0) return () => {};
+  if (selected.length === 0) return { update: () => {}, cuckooSpots: [] };
 
   const poleMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, metalness: 0.55, roughness: 0.45 });
   const housingMat = new THREE.MeshStandardMaterial({ color: 0x1e2530, roughness: 0.55 });
 
-  // Group A (主道路方向) / Group B (交差方向) 共有LEDマテリアル
-  const makeLampMat = (hex: number) =>
+  const pedRedTex = textures.getPedSignalTexture('red');
+  const pedGreenTex = textures.getPedSignalTexture('green');
+
+  const makeLampMat = (hex: number, pedTex?: THREE.CanvasTexture) =>
     new THREE.MeshStandardMaterial({
-      color: hex,
-      emissive: new THREE.Color(hex),
+      color: pedTex ? 0xffffff : hex,
+      map: pedTex ?? null,
+      emissiveMap: pedTex ?? null,
+      emissive: new THREE.Color(pedTex ? 0xffffff : hex),
       emissiveIntensity: 0.08,
       roughness: 0.2,
     });
 
-  const lampMatA = {
+  const makeSignalGroup = () => ({
     red: makeLampMat(0xef4444),
     yellow: makeLampMat(0xfacc15),
     green: makeLampMat(0x10b981),
-  };
-  const lampMatB = {
-    red: makeLampMat(0xef4444),
-    yellow: makeLampMat(0xfacc15),
-    green: makeLampMat(0x10b981),
-  };
+    pedRed: makeLampMat(0xef4444, pedRedTex),
+    pedGreen: makeLampMat(0x10b981, pedGreenTex),
+  });
+
+  const lampMatA = makeSignalGroup();
+  const lampMatB = makeSignalGroup();
+  const flashMatA = makeSignalGroup();
+  const flashMatB = makeSignalGroup();
 
   const poleGeo = new THREE.CylinderGeometry(0.11, 0.14, 6.2, 8);
   const armGeo = new THREE.BoxGeometry(0.14, 0.14, 4.4);
@@ -694,8 +757,13 @@ function buildTrafficLightsAndCrosswalks(
   const stripeMat = new THREE.MeshStandardMaterial({ color: 0xdbe4ef, roughness: 0.65 });
 
   const zebraTransforms: { x: number; y: number; z: number; yaw: number }[] = [];
+  const cuckooSpots: { x: number; z: number }[] = [];
 
   for (const inter of selected) {
+    if (inter.isMain && !inter.isFlashing) {
+      cuckooSpots.push({ x: inter.x, z: inter.z });
+    }
+
     const cornerConfigs: [number, number, boolean][] = [
       [inter.yaw + Math.PI * 0.25, inter.yaw, true],
       [inter.yaw - Math.PI * 0.75, inter.yaw + Math.PI, true],
@@ -712,31 +780,53 @@ function buildTrafficLightsAndCrosswalks(
       g.position.set(px, py, pz);
       g.rotation.y = facingYaw;
 
-      const pole = new THREE.Mesh(poleGeo, poleMat);
-      pole.position.y = 3.1;
-      const arm = new THREE.Mesh(armGeo, poleMat);
-      arm.position.set(0, 5.7, 2.0);
-      const box = new THREE.Mesh(boxGeo, housingMat);
-      box.position.set(0, 5.45, 3.6);
-      g.add(pole, arm, box);
+      const mats = inter.isFlashing
+        ? isGroupA
+          ? flashMatA
+          : flashMatB
+        : isGroupA
+          ? lampMatA
+          : lampMatB;
 
-      const mats = isGroupA ? lampMatA : lampMatB;
-      const redLens = new THREE.Mesh(lensGeo, mats.red);
-      redLens.position.set(0, 5.82, 3.74);
-      const yellowLens = new THREE.Mesh(lensGeo, mats.yellow);
-      yellowLens.position.set(0, 5.45, 3.74);
-      const greenLens = new THREE.Mesh(lensGeo, mats.green);
-      greenLens.position.set(0, 5.08, 3.74);
-      g.add(redLens, yellowLens, greenLens);
+      if (trafficSignalGltf) {
+        const cloned = trafficSignalGltf.scene.clone(true);
+        const swapMat = (name: string, m: THREE.Material) => {
+          const obj = cloned.getObjectByName(name) as THREE.Mesh | undefined;
+          if (obj && obj.isMesh) obj.material = m;
+        };
+        swapMat('LensRed', mats.red);
+        swapMat('LensYellow', mats.yellow);
+        swapMat('LensGreen', mats.green);
+        swapMat('PedLensRed', mats.pedRed);
+        swapMat('PedLensGreen', mats.pedGreen);
+        // Blender側は +X 腕伸ばしなので、交差点内側へ向くよう調整
+        cloned.rotation.y = -Math.PI * 0.5;
+        g.add(cloned);
+      } else {
+        const pole = new THREE.Mesh(poleGeo, poleMat);
+        pole.position.y = 3.1;
+        const arm = new THREE.Mesh(armGeo, poleMat);
+        arm.position.set(0, 5.7, 2.0);
+        const box = new THREE.Mesh(boxGeo, housingMat);
+        box.position.set(0, 5.45, 3.6);
+        g.add(pole, arm, box);
 
-      // 歩行者用信号機（縦型2灯）
-      const pedBox = new THREE.Mesh(pedBoxGeo, housingMat);
-      pedBox.position.set(0, 3.35, 0.24);
-      const pedRed = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 0.06), mats.red);
-      pedRed.position.set(0, 3.48, 0.36);
-      const pedGreen = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.16, 0.06), mats.green);
-      pedGreen.position.set(0, 3.22, 0.36);
-      g.add(pedBox, pedRed, pedGreen);
+        const redLens = new THREE.Mesh(lensGeo, mats.red);
+        redLens.position.set(0, 5.82, 3.74);
+        const yellowLens = new THREE.Mesh(lensGeo, mats.yellow);
+        yellowLens.position.set(0, 5.45, 3.74);
+        const greenLens = new THREE.Mesh(lensGeo, mats.green);
+        greenLens.position.set(0, 5.08, 3.74);
+        g.add(redLens, yellowLens, greenLens);
+
+        const pedBox = new THREE.Mesh(pedBoxGeo, housingMat);
+        pedBox.position.set(0, 3.35, 0.24);
+        const pedRed = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.18, 0.06), mats.pedRed);
+        pedRed.position.set(0, 3.48, 0.36);
+        const pedGreen = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.18, 0.06), mats.pedGreen);
+        pedGreen.position.set(0, 3.22, 0.36);
+        g.add(pedBox, pedRed, pedGreen);
+      }
 
       // 主側ポール1基に通り名標識（「平岸通」「福住桑園通」「澄川通」等）を掲示
       if (isGroupA && cornerAngle > inter.yaw) {
@@ -791,26 +881,45 @@ function buildTrafficLightsAndCrosswalks(
     scene.add(zebraInst);
   }
 
-  return (elapsedSec: number) => {
-    const phase = ((elapsedSec % 16) + 16) % 16;
-    const setGroup = (m: typeof lampMatA, state: 'G' | 'Y' | 'R') => {
-      m.green.emissiveIntensity = state === 'G' ? 2.1 : 0.06;
-      m.yellow.emissiveIntensity = state === 'Y' ? 2.1 : 0.06;
-      m.red.emissiveIntensity = state === 'R' ? 2.1 : 0.06;
-    };
-    if (phase < 6) {
-      setGroup(lampMatA, 'G');
-      setGroup(lampMatB, 'R');
-    } else if (phase < 8) {
-      setGroup(lampMatA, 'Y');
-      setGroup(lampMatB, 'R');
-    } else if (phase < 14) {
-      setGroup(lampMatA, 'R');
-      setGroup(lampMatB, 'G');
-    } else {
-      setGroup(lampMatA, 'R');
-      setGroup(lampMatB, 'Y');
-    }
+  return {
+    cuckooSpots,
+    update(elapsedSec: number) {
+      const phase = ((elapsedSec % 16) + 16) % 16;
+      const setGroup = (m: typeof lampMatA, state: 'G' | 'Y' | 'R') => {
+        m.green.emissiveIntensity = state === 'G' ? 2.1 : 0.06;
+        m.yellow.emissiveIntensity = state === 'Y' ? 2.1 : 0.06;
+        m.red.emissiveIntensity = state === 'R' ? 2.1 : 0.06;
+        m.pedGreen.emissiveIntensity = state === 'G' ? 1.85 : 0.05;
+        m.pedRed.emissiveIntensity = state !== 'G' ? 1.85 : 0.05;
+      };
+      if (phase < 6) {
+        setGroup(lampMatA, 'G');
+        setGroup(lampMatB, 'R');
+      } else if (phase < 8) {
+        setGroup(lampMatA, 'Y');
+        setGroup(lampMatB, 'R');
+      } else if (phase < 14) {
+        setGroup(lampMatA, 'R');
+        setGroup(lampMatB, 'G');
+      } else {
+        setGroup(lampMatA, 'R');
+        setGroup(lampMatB, 'Y');
+      }
+
+      // 深夜の住宅街点滅信号（0.7秒周期）
+      const blinkOn = Math.floor(elapsedSec / 0.7) % 2 === 0;
+      flashMatA.green.emissiveIntensity = 0.05;
+      flashMatA.red.emissiveIntensity = 0.05;
+      flashMatA.yellow.emissiveIntensity = blinkOn ? 2.1 : 0.06;
+      flashMatA.pedGreen.emissiveIntensity = 0.04;
+      flashMatA.pedRed.emissiveIntensity = blinkOn ? 1.5 : 0.08;
+
+      flashMatB.green.emissiveIntensity = 0.05;
+      flashMatB.yellow.emissiveIntensity = 0.05;
+      flashMatB.red.emissiveIntensity = blinkOn ? 2.1 : 0.06;
+      flashMatB.pedGreen.emissiveIntensity = 0.04;
+      flashMatB.pedRed.emissiveIntensity = blinkOn ? 1.5 : 0.08;
+    },
   };
 }
 

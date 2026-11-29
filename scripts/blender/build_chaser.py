@@ -17,6 +17,7 @@ from mathutils import Vector, Matrix, Euler
 
 
 OUT_PATH = "/Users/honda/town_hor/public/models/chaser.glb"
+SKIN_TEX_PATH = "/Users/honda/town_hor/public/textures/chaser-skin-horror.jpg"
 
 
 def clear_scene():
@@ -75,8 +76,15 @@ def generate_chaser_skin_textures():
     norm = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6
     normal = np.stack([nx / norm * 0.5 + 0.5, ny / norm * 0.5 + 0.5, nz / norm * 0.5 + 0.5, a], axis=-1)
 
+    if os.path.exists(SKIN_TEX_PATH):
+        alb_img = bpy.data.images.load(SKIN_TEX_PATH)
+        alb_img.colorspace_settings.name = "sRGB"
+        alb_img.pack()
+    else:
+        alb_img = make_packed_image("ChaserSkinAlbedo", albedo, "sRGB")
+
     return (
-        make_packed_image("ChaserSkinAlbedo", albedo, "sRGB"),
+        alb_img,
         make_packed_image("ChaserSkinRough", rough, "Non-Color"),
         make_packed_image("ChaserSkinNormal", normal, "Non-Color"),
     )
@@ -134,9 +142,9 @@ def build_materials():
     suit_mat = make_tex_mat("Suit", suit_alb, suit_rgh)
     shirt_mat = make_tex_mat("Shirt", color=(0.76, 0.79, 0.84), roughness=0.65)
     tie_mat = make_tex_mat("Tie", color=(0.06, 0.07, 0.14), roughness=0.45)
-    socket_mat = make_tex_mat("Socket", color=(0.03, 0.03, 0.07), roughness=0.85)
-    sclera_mat = make_tex_mat("Sclera", color=(0.94, 0.91, 0.89), roughness=0.08)
-    pupil_mat = make_tex_mat("Pupil", color=(0.02, 0.02, 0.04), roughness=0.05)
+    socket_mat = make_tex_mat("Socket", color=(0.025, 0.025, 0.055), roughness=0.88)
+    sclera_mat = make_tex_mat("Sclera", color=(0.94, 0.87, 0.87), roughness=0.05)
+    pupil_mat = make_tex_mat("Pupil", color=(0.01, 0.01, 0.02), roughness=0.03)
     teeth_mat = make_tex_mat("Teeth", color=(0.82, 0.79, 0.72), roughness=0.35)
     shoe_mat = make_tex_mat("Shoes", color=(0.05, 0.05, 0.07), roughness=0.22, metallic=0.1)
 
@@ -267,7 +275,7 @@ def build_chaser_mesh_and_weights(mats):
             p.y -= 0.025 * math.sin(p.z * 42.0)
         return p
 
-    v_head = smooth_shade_uv_sphere(bm, (0.0, -0.02, 2.38), (0.37, 0.35, 0.43), 36, 26, mat_index=0, deform_fn=head_sculpt)
+    v_head = smooth_shade_uv_sphere(bm, (0.0, -0.02, 2.38), (0.37, 0.35, 0.43), 46, 32, mat_index=0, deform_fn=head_sculpt)
     tag_region(v_head, region, "head")
 
     # Ears

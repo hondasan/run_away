@@ -4,6 +4,8 @@ export interface LoadedGameAssets {
   chaser: GLTF | null;
   player: GLTF | null;
   buildingParts: GLTF | null;
+  eerieNpcs: GLTF | null;
+  trafficSignal: GLTF | null;
 }
 
 async function loadOptionalGltf(loader: GLTFLoader, url: string): Promise<GLTF | null> {
@@ -17,11 +19,13 @@ async function loadOptionalGltf(loader: GLTFLoader, url: string): Promise<GLTF |
 
 export async function loadGameAssets(baseUrl: string): Promise<LoadedGameAssets> {
   const loader = new GLTFLoader();
-  const [chaser, player, buildingParts] = await Promise.all([
+  const [chaser, player, buildingParts, eerieNpcs, trafficSignal] = await Promise.all([
     loadOptionalGltf(loader, `${baseUrl}models/chaser.glb`),
     loadOptionalGltf(loader, `${baseUrl}models/player.glb`),
     loadOptionalGltf(loader, `${baseUrl}models/building-parts.glb`),
+    loadOptionalGltf(loader, `${baseUrl}models/eerie-npcs.glb`),
+    loadOptionalGltf(loader, `${baseUrl}models/traffic-signal.glb`),
   ]);
 
-  return { chaser, player, buildingParts };
+  return { chaser, player, buildingParts, eerieNpcs, trafficSignal };
 }

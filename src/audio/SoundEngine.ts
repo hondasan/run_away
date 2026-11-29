@@ -4,6 +4,8 @@
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private masterGain: GainNode | null = null;
+  private masterVolume = 0.85;
   private windGain: GainNode | null = null;
   private chaseGain: GainNode | null = null;
   private chaseStepTimer = 0;
@@ -11,6 +13,18 @@ export class SoundEngine {
   private heartbeatTimer = 0;
   private enemyStepTimer = 0;
   private trainAudioCooldown = 0;
+  private pantTimer = 0;
+
+  private get out(): AudioNode {
+    return this.masterGain ?? this.ctx!.destination;
+  }
+
+  public setMasterVolume(vol: number): void {
+    this.masterVolume = Math.max(0, Math.min(1, vol));
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.05);
+    }
+  }
 
   public init(): void {
     if (this.ctx) {
@@ -24,6 +38,10 @@ export class SoundEngine {
     if (!AudioCtx) return;
 
     this.ctx = new AudioCtx();
+    this.masterGain = this.ctx.createGain();
+    this.masterGain.gain.value = this.masterVolume;
+    this.masterGain.connect(this.ctx.destination);
+
     // 2秒間のホワイトノイズバッファ
     const sr = this.ctx.sampleRate;
     const buf = this.ctx.createBuffer(1, sr * 2, sr);
@@ -55,12 +73,12 @@ export class SoundEngine {
     this.windGain.gain.value = 0.055;
     windSrc.connect(filter);
     filter.connect(this.windGain);
-    this.windGain.connect(this.ctx.destination);
+    this.windGain.connect(this.out);
     windSrc.start();
 
     this.chaseGain = this.ctx.createGain();
     this.chaseGain.gain.value = 0;
-    this.chaseGain.connect(this.ctx.destination);
+    this.chaseGain.connect(this.out);
   }
 
   public setWindIntensity(level: number): void {
@@ -87,7 +105,7 @@ export class SoundEngine {
 
     src.connect(filter);
     filter.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.out);
     src.start(now, Math.random() * 1.5, 0.12);
   }
 
@@ -102,7 +120,7 @@ export class SoundEngine {
     g.gain.setValueAtTime(0.11, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
     osc.connect(g);
-    g.connect(this.ctx.destination);
+    g.connect(this.out);
     osc.start(now);
     osc.stop(now + 0.045);
   }
@@ -120,7 +138,7 @@ export class SoundEngine {
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
     src.connect(filter);
     filter.connect(g);
-    g.connect(this.ctx.destination);
+    g.connect(this.out);
     src.start(now, 0, 0.2);
   }
 
@@ -138,7 +156,7 @@ export class SoundEngine {
     og.gain.setValueAtTime(0.18, now);
     og.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
     osc.connect(og);
-    og.connect(this.ctx.destination);
+    og.connect(this.out);
     osc.start(now);
     osc.stop(now + 0.26);
 
@@ -152,7 +170,7 @@ export class SoundEngine {
     ng.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
     src.connect(hp);
     hp.connect(ng);
-    ng.connect(this.ctx.destination);
+    ng.connect(this.out);
     src.start(now, 0, 0.14);
   }
 
@@ -176,7 +194,7 @@ export class SoundEngine {
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
       osc.connect(lp);
       lp.connect(g);
-      g.connect(this.ctx.destination);
+      g.connect(this.out);
       osc.start(now);
       osc.stop(now + 0.6);
     });
@@ -196,7 +214,7 @@ export class SoundEngine {
     g.gain.setValueAtTime(0.06, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
     osc.connect(g);
-    g.connect(this.ctx.destination);
+    g.connect(this.out);
     osc.start(now);
     osc.stop(now + 0.28);
   }
@@ -217,10 +235,132 @@ export class SoundEngine {
       g.gain.setValueAtTime(0.075, now);
       g.gain.exponentialRampToValueAtTime(0.0008, now + 0.75);
       osc.connect(g);
-      g.connect(this.ctx.destination);
+      g.connect(this.out);
       osc.start(now);
       osc.stop(now + 0.8);
     });
+  }
+
+  /**
+   * 深夜の音響式歩行者信号「カッコー…カッコー…」（3D定位）。
+   */
+  public playPedestrianCuckoo(volume: number, pan: number): void {
+    if (!this.ctx || volume <= 0.005) return;
+    const now = this.ctx.currentTime;
+    const panner = this.ctx.createStereoPanner();
+    panner.pan.value = Math.max(-1, Math.min(1, pan));
+    panner.connect(this.out);
+
+    [
+      [0.0, 932.33, 0.16],
+      [0.2, 740.0, 0.28],
+    ].forEach(([offset, freq, dur]) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + offset);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0005, now + offset);
+      g.gain.linearRampToValueAtTime(volume * 0.14, now + offset + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0005, now + offset + dur);
+      osc.connect(g);
+      g.connect(panner);
+      osc.start(now + offset);
+      osc.stop(now + offset + dur + 0.02);
+    });
+  }
+
+  /**
+   * 誰もいない公園で勝手に揺れるブランコの金属軋み音。
+   */
+  public playSwingCreak(volume: number, pan: number): void {
+    if (!this.ctx || volume <= 0.005) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(620 + Math.random() * 90, now);
+    osc.frequency.exponentialRampToValueAtTime(480, now + 0.35);
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 1100;
+    bp.Q.value = 6.5;
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0005, now);
+    g.gain.linearRampToValueAtTime(volume * 0.09, now + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 0.38);
+
+    const panner = this.ctx.createStereoPanner();
+    panner.pan.value = Math.max(-1, Math.min(1, pan));
+
+    osc.connect(bp);
+    bp.connect(g);
+    g.connect(panner);
+    panner.connect(this.out);
+    osc.start(now);
+    osc.stop(now + 0.4);
+  }
+
+  /**
+   * 公園・窓の人影が消えた瞬間の不穏な冷気音・囁き気配。
+   */
+  public playEerieVanishCue(pan: number): void {
+    if (!this.ctx || !this.noiseBuffer) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1600, now);
+    bp.frequency.exponentialRampToValueAtTime(420, now + 0.45);
+    bp.Q.value = 3.2;
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.11, now + 0.05);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 0.48);
+
+    const panner = this.ctx.createStereoPanner();
+    panner.pan.value = Math.max(-1, Math.min(1, pan));
+
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(panner);
+    panner.connect(this.out);
+    src.start(now, Math.random() * 0.5, 0.5);
+  }
+
+  /**
+   * スタミナ低下時の苦しい息切れ呼吸音。
+   */
+  public updateBreathPant(dt: number, stamina: number, isSprinting: boolean): void {
+    if (!this.ctx || !this.noiseBuffer) return;
+    if (stamina >= 32) {
+      this.pantTimer = 0;
+      return;
+    }
+    this.pantTimer -= dt;
+    if (this.pantTimer > 0) return;
+    const exhaustion = 1 - stamina / 32;
+    this.pantTimer = isSprinting ? 0.55 - exhaustion * 0.14 : 0.85 - exhaustion * 0.2;
+
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 720;
+    bp.Q.value = 2.0;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.03 + exhaustion * 0.05, now + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 0.34);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.out);
+    src.start(now, Math.random() * 0.8, 0.36);
   }
 
   /**
@@ -316,7 +456,7 @@ export class SoundEngine {
     g.gain.linearRampToValueAtTime(0.001, now + 0.9);
     src.connect(filter);
     filter.connect(g);
-    g.connect(this.ctx.destination);
+    g.connect(this.out);
     src.start(now, 0, 0.95);
   }
 
@@ -335,7 +475,7 @@ export class SoundEngine {
       g.gain.setValueAtTime(0.11, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.85);
       osc.connect(g);
-      g.connect(this.ctx.destination);
+      g.connect(this.out);
       osc.start(now);
       osc.stop(now + 0.88);
     }
@@ -357,7 +497,7 @@ export class SoundEngine {
       g.gain.setValueAtTime(0.14, t);
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.85);
       osc.connect(g);
-      g.connect(this.ctx.destination);
+      g.connect(this.out);
       osc.start(t);
       osc.stop(t + 0.9);
     });
@@ -376,7 +516,7 @@ export class SoundEngine {
       g.gain.setValueAtTime(volume * (idx === 0 ? 1 : 0.72), now + offset);
       g.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.14);
       osc.connect(g);
-      g.connect(this.ctx.destination);
+      g.connect(this.out);
       osc.start(now + offset);
       osc.stop(now + offset + 0.15);
     });
@@ -399,7 +539,7 @@ export class SoundEngine {
 
     osc.connect(g);
     g.connect(panner);
-    panner.connect(this.ctx.destination);
+    panner.connect(this.out);
     osc.start(now);
     osc.stop(now + 0.17);
   }

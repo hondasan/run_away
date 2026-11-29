@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ChaserAI } from '../src/ai/ChaserAI';
 import { NavGraph } from '../src/ai/NavGraph';
 import { CollisionSystem } from '../src/physics/CollisionSystem';
-import { DIFFICULTY_CONFIG, type HidingSpotData, type SumikawaMapData } from '../src/types/map';
+import { computeGameRank, DIFFICULTY_CONFIG, type HidingSpotData, type SumikawaMapData } from '../src/types/map';
 import { MapData } from '../src/world/MapData';
 
 function createSyntheticWorld(): {
@@ -171,5 +171,11 @@ describe('衝突判定と青鬼 AI 隠れルール', () => {
     expect(ai.speed).toBe(0);
     expect(ai.caughtTriggered).toBe(false);
     expect(DIFFICULTY_CONFIG.normal.chaserChaseSpeed).toBeLessThan(6.0);
+  });
+
+  it('追跡者数・難易度・クリアタイムに応じたランク評価が正しく算出される', () => {
+    expect(computeGameRank('escaped', 140, 'hard', 3, 1)).toBe('S');
+    expect(computeGameRank('escaped', 280, 'normal', 1, 4)).toBe('B');
+    expect(computeGameRank('caught', 90, 'nightmare', 5, 2)).toBe('C');
   });
 });

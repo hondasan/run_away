@@ -1,9 +1,9 @@
 """
-Blender headless script to generate a winter Sapporo Player character for TPS mode.
+Blender headless script to generate a realistic 8-head winter Sapporo Player character.
 Output: /Users/honda/town_hor/public/models/player.glb
 Coordinate convention:
   Blender +Y faces Three.js -Z (PlayerController forward = (-sin(yaw), -cos(yaw))).
-  Blender +Z is up; total height ~1.76m, boots at Z=0.
+  Blender +Z is up; total height ~1.74m, boots at Z=0.
   Character Right = +X, Left = -X.
 Animations exported: Idle, Walk, Sprint, Crouch
 """
@@ -17,6 +17,7 @@ from mathutils import Vector
 
 
 OUT_PATH = "/Users/honda/town_hor/public/models/player.glb"
+COAT_TEX_PATH = "/Users/honda/town_hor/public/textures/winter-coat-fabric.jpg"
 
 
 def clear_scene():
@@ -39,28 +40,25 @@ def make_packed_image(name, rgba_array, colorspace="sRGB"):
     return img
 
 
-def generate_nylon_textures():
+def load_or_generate_coat_textures():
     S = 256
     yy, xx = np.mgrid[0:S, 0:S]
-    # Horizontal down parka baffle ridges + fine ripstop grid
     baffle = np.abs(np.sin(yy / S * math.pi * 8.0))
     rip = ((xx % 6 == 0) | (yy % 6 == 0)).astype(np.float32) * 0.03
-    rng = np.random.default_rng(12)
-    grain = rng.normal(0.0, 0.015, (S, S))
+    a = np.ones((S, S), dtype=np.float32)
+    rough_v = np.clip(0.56 - baffle * 0.14 + rip * 2.0, 0.34, 0.80)
+    rough_img = make_packed_image("ParkaRough", np.stack([rough_v, rough_v, rough_v, a], axis=-1), "Non-Color")
 
-    shade = 0.72 + baffle * 0.25 + rip + grain
-    r = np.clip(0.11 * shade, 0.05, 0.25)
-    g = np.clip(0.20 * shade, 0.09, 0.42)
-    b = np.clip(0.34 * shade, 0.16, 0.68)
-    a = np.ones_like(r)
-    albedo = np.stack([r, g, b, a], axis=-1)
+    if os.path.exists(COAT_TEX_PATH):
+        alb_img = bpy.data.images.load(COAT_TEX_PATH)
+        alb_img.colorspace_settings.name = "sRGB"
+        alb_img.pack()
+    else:
+        shade = 0.72 + baffle * 0.25 + rip
+        albedo = np.stack([0.11 * shade, 0.18 * shade, 0.30 * shade, a], axis=-1)
+        alb_img = make_packed_image("ParkaAlbedo", albedo, "sRGB")
 
-    rough_v = np.clip(0.54 - baffle * 0.14 + rip * 2.0, 0.32, 0.78)
-    rough = np.stack([rough_v, rough_v, rough_v, a], axis=-1)
-    return (
-        make_packed_image("ParkaAlbedo", albedo, "sRGB"),
-        make_packed_image("ParkaRough", rough, "Non-Color"),
-    )
+    return alb_img, rough_img
 
 
 def generate_knit_textures():
@@ -68,12 +66,12 @@ def generate_knit_textures():
     yy, xx = np.mgrid[0:S, 0:S]
     rib = 0.82 + 0.18 * np.sin(xx / S * math.tau * 18.0) * np.cos(yy / S * math.tau * 8.0)
     a = np.ones_like(rib)
-    albedo = np.stack([0.82 * rib, 0.86 * rib, 0.92 * rib, a], axis=-1)
+    albedo = np.stack([0.78 * rib, 0.82 * rib, 0.88 * rib, a], axis=-1)
     return make_packed_image("KnitAlbedo", albedo, "sRGB")
 
 
 def build_materials():
-    parka_alb, parka_rgh = generate_nylon_textures()
+    parka_alb, parka_rgh = load_or_generate_coat_textures()
     knit_alb = generate_knit_textures()
 
     def make_mat(name, alb=None, rgh=None, color=(0.5, 0.5, 0.5), roughness=0.6, metallic=0.0, emission=None, em_str=0.0):
@@ -100,36 +98,42 @@ def build_materials():
         return mat
 
     parka_mat = make_mat("Parka", alb=parka_alb, rgh=parka_rgh)
-    stripe_mat = make_mat("Reflective", color=(0.82, 0.88, 0.96), roughness=0.25, emission=(0.18, 0.25, 0.34), em_str=0.6)
+    stripe_mat = make_mat("Reflective", color=(0.82, 0.88, 0.96), roughness=0.25, emission=(0.18, 0.25, 0.34), em_str=0.5)
     scarf_mat = make_mat("Scarf", alb=knit_alb, roughness=0.92)
-    hat_mat = make_mat("Beanie", color=(0.58, 0.14, 0.18), roughness=0.88)
-    fur_mat = make_mat("HoodFur", color=(0.74, 0.68, 0.62), roughness=0.95)
-    skin_mat = make_mat("Skin", color=(0.82, 0.64, 0.52), roughness=0.62)
-    pants_mat = make_mat("Pants", color=(0.11, 0.14, 0.19), roughness=0.78)
-    boot_mat = make_mat("Boots", color=(0.18, 0.12, 0.09), roughness=0.68)
-    glove_mat = make_mat("Gloves", color=(0.08, 0.10, 0.13), roughness=0.82)
-    torch_mat = make_mat("Torch", color=(0.14, 0.16, 0.20), roughness=0.35, metallic=0.8)
+    hat_mat = make_mat("Beanie", color=(0.45, 0.14, 0.17), roughness=0.88)
+    fur_mat = make_mat("HoodFur", color=(0.68, 0.63, 0.58), roughness=0.95)
+    skin_mat = make_mat("Skin", color=(0.79, 0.62, 0.52), roughness=0.58)
+    hair_mat = make_mat("Hair", color=(0.06, 0.05, 0.05), roughness=0.82)
+    pants_mat = make_mat("Pants", color=(0.10, 0.12, 0.17), roughness=0.76)
+    boot_mat = make_mat("Boots", color=(0.14, 0.10, 0.08), roughness=0.62)
+    glove_mat = make_mat("Gloves", color=(0.07, 0.08, 0.11), roughness=0.82)
+    torch_mat = make_mat("Torch", color=(0.14, 0.16, 0.20), roughness=0.32, metallic=0.85)
 
-    return [parka_mat, stripe_mat, scarf_mat, hat_mat, fur_mat, skin_mat, pants_mat, boot_mat, glove_mat, torch_mat]
+    return [
+        parka_mat, stripe_mat, scarf_mat, hat_mat, fur_mat,
+        skin_mat, pants_mat, boot_mat, glove_mat, torch_mat, hair_mat,
+    ]
 
 
-def add_sphere(bm, center, radii, u_segs=20, v_segs=14, mat_index=0):
+def add_sphere(bm, center, radii, u_segs=24, v_segs=16, mat_index=0, deform_fn=None):
     ret = bmesh.ops.create_uvsphere(bm, u_segments=u_segs, v_segments=v_segs, radius=1.0)
     verts = ret["verts"]
     for v in verts:
-        v.co = Vector((center[0] + v.co.x * radii[0], center[1] + v.co.y * radii[1], center[2] + v.co.z * radii[2]))
+        p = v.co.copy()
+        if deform_fn:
+            p = deform_fn(p)
+        v.co = Vector((center[0] + p.x * radii[0], center[1] + p.y * radii[1], center[2] + p.z * radii[2]))
         for f in v.link_faces:
             f.material_index = mat_index
             f.smooth = True
     return verts
 
 
-def add_capsule(bm, p0, p1, r0, r1, segs=14, rings=7, mat_index=0, flare_fn=None):
+def add_capsule(bm, p0, p1, r0, r1, segs=16, rings=8, mat_index=0, flare_fn=None):
     v0 = Vector(p0)
     v1 = Vector(p1)
     axis = v1 - v0
-    length = axis.length
-    if length < 1e-5:
+    if axis.length < 1e-5:
         return []
     z_dir = axis.normalized()
     ref = Vector((1, 0, 0)) if abs(z_dir.x) < 0.9 else Vector((0, 1, 0))
@@ -142,7 +146,7 @@ def add_capsule(bm, p0, p1, r0, r1, segs=14, rings=7, mat_index=0, flare_fn=None
         c = v0.lerp(v1, t)
         rad = r0 * (1 - t) + r1 * t
         if ri == 0 or ri == rings:
-            rad *= 0.85
+            rad *= 0.86
         row = []
         for si in range(segs):
             ang = si / segs * math.tau
@@ -159,8 +163,8 @@ def add_capsule(bm, p0, p1, r0, r1, segs=14, rings=7, mat_index=0, flare_fn=None
             f.material_index = mat_index
             f.smooth = True
 
-    cap0 = bm.verts.new(v0 - z_dir * (r0 * 0.4))
-    cap1 = bm.verts.new(v1 + z_dir * (r1 * 0.4))
+    cap0 = bm.verts.new(v0 - z_dir * (r0 * 0.38))
+    cap1 = bm.verts.new(v1 + z_dir * (r1 * 0.38))
     for si in range(segs):
         si2 = (si + 1) % segs
         f0 = bm.faces.new((cap0, ring_verts[0][si2], ring_verts[0][si]))
@@ -187,72 +191,94 @@ def assign_uv_planar(bm):
         for loop in f.loops:
             co = loop.vert.co
             ang = math.atan2(co.y, co.x) / math.tau + 0.5
-            loop[uv_layer].uv = (ang * 2.0, co.z * 0.9)
+            loop[uv_layer].uv = (ang * 2.5, co.z * 1.1)
 
 
 def build_player_mesh_and_weights(mats):
     bm = bmesh.new()
     region = {}
 
-    # 1. Quilted Down Parka Torso (facing +Y)
-    def parka_baffle(pos: Vector, t: float, ang: float) -> Vector:
-        pos.y *= 0.72
-        puff = 0.016 * abs(math.sin(t * math.pi * 5.0))
+    # 1. Anatomical 8-head Winter Parka Torso (facing +Y; Z=0.78..1.44)
+    def parka_sculpt(pos: Vector, t: float, ang: float) -> Vector:
+        # Tailored waist taper & broadened shoulders
+        waist = 0.88 if 0.25 < t < 0.55 else 1.0
+        shoulder = 1.12 if t > 0.78 else 1.0
+        pos.x *= waist * shoulder
+        pos.y *= 0.66 * waist
+        # Quilted baffle seams
+        puff = 0.011 * abs(math.sin(t * math.pi * 6.0))
         pos.x += math.cos(ang) * puff
         pos.y += math.sin(ang) * puff
         return pos
 
-    v_torso = add_capsule(bm, (0, 0, 0.86), (0, 0, 1.44), 0.21, 0.23, segs=20, rings=12, mat_index=0, flare_fn=parka_baffle)
+    v_torso = add_capsule(bm, (0, 0, 0.78), (0, 0, 1.44), 0.195, 0.205, segs=22, rings=14, mat_index=0, flare_fn=parka_sculpt)
     tag_region(v_torso, region, "torso")
 
-    # Reflective safety band on chest & back
-    v_band = add_capsule(bm, (0, 0, 1.24), (0, 0, 1.29), 0.235, 0.235, segs=18, rings=2, mat_index=1, flare_fn=lambda p, t, a: Vector((p.x, p.y * 0.72, p.z)))
+    # Subtle reflective trim across upper back/chest
+    v_band = add_capsule(
+        bm, (0, 0, 1.24), (0, 0, 1.27), 0.195, 0.195, segs=20, rings=2, mat_index=1,
+        flare_fn=lambda p, t, a: Vector((p.x * 1.04, p.y * 0.68, p.z))
+    )
     tag_region(v_band, region, "chest")
 
-    # Hood dropped behind collar + fur rim (resting on -Y back)
-    v_hood = add_sphere(bm, (0.0, -0.14, 1.45), (0.16, 0.14, 0.12), 16, 12, mat_index=0)
-    v_fur = add_sphere(bm, (0.0, -0.18, 1.48), (0.16, 0.09, 0.07), 16, 10, mat_index=4)
+    # Dropped winter hood + realistic fur rim on back (-Y)
+    v_hood = add_sphere(bm, (0.0, -0.13, 1.44), (0.145, 0.13, 0.105), 18, 12, mat_index=0)
+    v_fur = add_sphere(bm, (0.0, -0.17, 1.46), (0.15, 0.08, 0.065), 16, 10, mat_index=4)
     tag_region(v_hood + v_fur, region, "chest")
 
-    # Knit Scarf around neck & tail down -Y/front
-    v_scarf_ring = add_capsule(bm, (0, 0, 1.44), (0, 0, 1.52), 0.135, 0.135, segs=16, rings=3, mat_index=2)
-    v_scarf_tail = add_capsule(bm, (0.07, -0.17, 1.46), (0.09, -0.22, 1.20), 0.045, 0.042, segs=10, rings=5, mat_index=2)
-    tag_region(v_scarf_ring, region, "neck")
+    # Neck & draped knit scarf
+    v_neck = add_capsule(bm, (0, 0, 1.41), (0, 0.01, 1.54), 0.056, 0.052, segs=14, rings=3, mat_index=5)
+    v_scarf_ring = add_capsule(bm, (0, 0, 1.42), (0, 0, 1.50), 0.105, 0.102, segs=18, rings=3, mat_index=2)
+    v_scarf_tail = add_capsule(bm, (0.065, -0.145, 1.43), (0.085, -0.185, 1.17), 0.038, 0.036, segs=10, rings=5, mat_index=2)
+    tag_region(v_neck + v_scarf_ring, region, "neck")
     tag_region(v_scarf_tail, region, "chest")
 
-    # 2. Head & Knit Beanie with Pom
-    v_head = add_sphere(bm, (0.0, 0.01, 1.62), (0.118, 0.128, 0.138), 22, 16, mat_index=5)
-    v_beanie = add_sphere(bm, (0.0, 0.0, 1.65), (0.126, 0.132, 0.125), 20, 14, mat_index=3)
-    v_cuff = add_capsule(bm, (0.0, 0.0, 1.63), (0.0, 0.0, 1.69), 0.132, 0.132, segs=20, rings=2, mat_index=3)
-    v_pom = add_sphere(bm, (0.0, -0.02, 1.79), (0.045, 0.045, 0.045), 12, 8, mat_index=2)
-    tag_region(v_head + v_beanie + v_cuff + v_pom, region, "head")
+    # 2. Realistic 8-Head Sculpted Head + Hair + Knit Beanie (Z=1.50..1.76)
+    def head_sculpt(p: Vector) -> Vector:
+        # +Y is face front
+        if p.z < 0:
+            p.x *= 0.78 + 0.18 * (1.0 + p.z)
+        if p.y > 0.45 and abs(p.x) < 0.12 and -0.25 < p.z < 0.12:
+            p.y += 0.15 * (1.0 - abs(p.x) / 0.12)
+        for sx in (-0.34, 0.34):
+            d = math.hypot(p.x - sx, p.z - 0.08)
+            if p.y > 0.35 and d < 0.24:
+                p.y -= 0.09 * math.cos(d / 0.24 * math.pi * 0.5)
+        return p
 
-    # 3. Arms, Gloves & Flashlight in Right Hand (+X = Right when facing +Y)
+    v_head = add_sphere(bm, (0.0, 0.01, 1.615), (0.092, 0.106, 0.118), 26, 18, mat_index=5, deform_fn=head_sculpt)
+    v_hair = add_sphere(bm, (0.0, -0.012, 1.625), (0.096, 0.105, 0.108), 18, 12, mat_index=10)
+    v_beanie = add_sphere(bm, (0.0, 0.0, 1.655), (0.101, 0.112, 0.096), 22, 14, mat_index=3)
+    v_cuff = add_capsule(bm, (0.0, 0.0, 1.628), (0.0, 0.0, 1.675), 0.105, 0.105, segs=22, rings=2, mat_index=3)
+    v_pom = add_sphere(bm, (0.0, -0.025, 1.76), (0.034, 0.034, 0.034), 12, 8, mat_index=2)
+    tag_region(v_head + v_hair + v_beanie + v_cuff + v_pom, region, "head")
+
+    # 3. Articulated Arms, Gloves & LED Flashlight (+X = Right when facing +Y)
     for side, sx in (("R", 1.0), ("L", -1.0)):
-        sh = (sx * 0.26, 0.0, 1.38)
-        el = (sx * 0.28, 0.01, 1.12)
-        wr = (sx * 0.27, 0.05, 0.86)
-        v_ua = add_capsule(bm, sh, el, 0.088, 0.075, segs=12, rings=6, mat_index=0)
-        v_fa = add_capsule(bm, el, wr, 0.074, 0.062, segs=12, rings=6, mat_index=0)
-        v_gl = add_sphere(bm, (sx * 0.27, 0.06, 0.81), (0.052, 0.058, 0.065), 12, 8, mat_index=8)
+        sh = (sx * 0.225, 0.0, 1.38)
+        el = (sx * 0.245, -0.01, 1.11)
+        wr = (sx * 0.240, 0.04, 0.85)
+        v_ua = add_capsule(bm, sh, el, 0.072, 0.062, segs=14, rings=6, mat_index=0)
+        v_fa = add_capsule(bm, el, wr, 0.061, 0.049, segs=14, rings=6, mat_index=0)
+        v_gl = add_sphere(bm, (sx * 0.240, 0.05, 0.80), (0.040, 0.048, 0.055), 12, 8, mat_index=8)
         tag_region(v_ua, region, f"uarm_{side}")
         tag_region(v_fa, region, f"farm_{side}")
         tag_region(v_gl, region, f"hand_{side}")
         if side == "R":
-            v_torch = add_capsule(bm, (sx * 0.27, -0.04, 0.81), (sx * 0.27, 0.18, 0.81), 0.024, 0.032, segs=12, rings=3, mat_index=9)
+            v_torch = add_capsule(bm, (sx * 0.240, -0.04, 0.80), (sx * 0.240, 0.17, 0.80), 0.021, 0.029, segs=12, rings=3, mat_index=9)
             tag_region(v_torch, region, "hand_R")
 
-    # 4. Insulated Winter Pants & Snow Boots
+    # 4. Natural Tapered Winter Trousers & Boots
     for side, sx in (("R", 1.0), ("L", -1.0)):
-        hip = (sx * 0.115, 0.0, 0.84)
-        knee = (sx * 0.115, 0.01, 0.44)
-        ankle = (sx * 0.115, -0.01, 0.10)
-        v_th = add_capsule(bm, hip, knee, 0.102, 0.084, segs=14, rings=6, mat_index=6)
-        v_sh = add_capsule(bm, knee, ankle, 0.082, 0.068, segs=14, rings=6, mat_index=6)
-        # Winter boot toe pointing +Y
-        v_boot = add_sphere(bm, (sx * 0.115, 0.045, 0.06), (0.068, 0.145, 0.062), 14, 10, mat_index=7)
+        hip = (sx * 0.105, 0.0, 0.83)
+        knee = (sx * 0.105, 0.01, 0.44)
+        ankle = (sx * 0.105, -0.01, 0.095)
+        v_th = add_capsule(bm, hip, knee, 0.094, 0.072, segs=14, rings=6, mat_index=6)
+        v_sh = add_capsule(bm, knee, ankle, 0.070, 0.055, segs=14, rings=6, mat_index=6)
+        v_boot_cuff = add_capsule(bm, (sx * 0.105, 0.0, 0.07), (sx * 0.105, 0.0, 0.15), 0.062, 0.060, segs=12, rings=2, mat_index=7)
+        v_boot = add_sphere(bm, (sx * 0.105, 0.045, 0.052), (0.058, 0.138, 0.052), 14, 10, mat_index=7)
         tag_region(v_th, region, f"thigh_{side}")
-        tag_region(v_sh, region, f"shin_{side}")
+        tag_region(v_sh + v_boot_cuff, region, f"shin_{side}")
         tag_region(v_boot, region, f"foot_{side}")
 
     assign_uv_planar(bm)
@@ -290,20 +316,20 @@ def build_armature_and_bind(mesh_obj, vert_regions):
             b.use_connect = connect
         return b
 
-    pelvis = add_bone("Pelvis", (0, 0, 0.84), (0, 0, 1.02))
-    spine = add_bone("Spine", (0, 0, 1.02), (0, 0, 1.24), pelvis, True)
-    chest = add_bone("Chest", (0, 0, 1.24), (0, 0, 1.44), spine, True)
-    neck = add_bone("Neck", (0, 0, 1.44), (0, 0, 1.54), chest, True)
-    add_bone("Head", (0, 0, 1.54), (0, 0, 1.78), neck, True)
+    pelvis = add_bone("Pelvis", (0, 0, 0.83), (0, 0, 1.01))
+    spine = add_bone("Spine", (0, 0, 1.01), (0, 0, 1.23), pelvis, True)
+    chest = add_bone("Chest", (0, 0, 1.23), (0, 0, 1.43), spine, True)
+    neck = add_bone("Neck", (0, 0, 1.43), (0, 0, 1.53), chest, True)
+    add_bone("Head", (0, 0, 1.53), (0, 0, 1.76), neck, True)
 
     for side, sx in (("R", 1.0), ("L", -1.0)):
-        ua = add_bone(f"UpperArm.{side}", (sx * 0.26, 0, 1.38), (sx * 0.28, 0.01, 1.12), chest, False)
-        fa = add_bone(f"Forearm.{side}", (sx * 0.28, 0.01, 1.12), (sx * 0.27, 0.05, 0.86), ua, True)
-        add_bone(f"Hand.{side}", (sx * 0.27, 0.05, 0.86), (sx * 0.27, 0.06, 0.76), fa, True)
+        ua = add_bone(f"UpperArm.{side}", (sx * 0.225, 0, 1.38), (sx * 0.245, -0.01, 1.11), chest, False)
+        fa = add_bone(f"Forearm.{side}", (sx * 0.245, -0.01, 1.11), (sx * 0.240, 0.04, 0.85), ua, True)
+        add_bone(f"Hand.{side}", (sx * 0.240, 0.04, 0.85), (sx * 0.240, 0.05, 0.75), fa, True)
 
-        th = add_bone(f"Thigh.{side}", (sx * 0.115, 0, 0.84), (sx * 0.115, 0.01, 0.44), pelvis, False)
-        sh = add_bone(f"Shin.{side}", (sx * 0.115, 0.01, 0.44), (sx * 0.115, -0.01, 0.10), th, True)
-        add_bone(f"Foot.{side}", (sx * 0.115, -0.01, 0.10), (sx * 0.115, 0.14, 0.03), sh, True)
+        th = add_bone(f"Thigh.{side}", (sx * 0.105, 0, 0.83), (sx * 0.105, 0.01, 0.44), pelvis, False)
+        sh = add_bone(f"Shin.{side}", (sx * 0.105, 0.01, 0.44), (sx * 0.105, -0.01, 0.095), th, True)
+        add_bone(f"Foot.{side}", (sx * 0.105, -0.01, 0.095), (sx * 0.105, 0.14, 0.03), sh, True)
 
     bpy.ops.object.mode_set(mode="OBJECT")
 
@@ -326,19 +352,19 @@ def build_armature_and_bind(mesh_obj, vert_regions):
         elif reg == "chest":
             weights["Chest"] = 1.0
         elif reg == "torso":
-            if z < 1.04:
-                t = max(0.0, min(1.0, (z - 0.86) / 0.18))
+            if z < 1.02:
+                t = max(0.0, min(1.0, (z - 0.78) / 0.24))
                 weights["Pelvis"] = 1.0 - t
                 weights["Spine"] = t
-            elif z < 1.26:
-                t = (z - 1.04) / 0.22
+            elif z < 1.25:
+                t = (z - 1.02) / 0.23
                 weights["Spine"] = 1.0 - t
                 weights["Chest"] = t
             else:
                 weights["Chest"] = 1.0
         elif reg.startswith("uarm_"):
             s = reg[-1]
-            t = max(0.0, min(1.0, (1.38 - z) / 0.26))
+            t = max(0.0, min(1.0, (1.38 - z) / 0.27))
             if t < 0.22:
                 b = (0.22 - t) / 0.22 * 0.35
                 weights["Chest"] = b
@@ -351,7 +377,7 @@ def build_armature_and_bind(mesh_obj, vert_regions):
                 weights[f"UpperArm.{s}"] = 1.0
         elif reg.startswith("farm_"):
             s = reg[-1]
-            t = max(0.0, min(1.0, (1.12 - z) / 0.26))
+            t = max(0.0, min(1.0, (1.11 - z) / 0.26))
             if t < 0.2:
                 b = (0.2 - t) / 0.2 * 0.4
                 weights[f"UpperArm.{s}"] = b
@@ -367,7 +393,7 @@ def build_armature_and_bind(mesh_obj, vert_regions):
             weights[f"Hand.{s}"] = 1.0
         elif reg.startswith("thigh_"):
             s = reg[-1]
-            t = max(0.0, min(1.0, (0.84 - z) / 0.40))
+            t = max(0.0, min(1.0, (0.83 - z) / 0.39))
             if t < 0.2:
                 b = (0.2 - t) / 0.2 * 0.35
                 weights["Pelvis"] = b
@@ -380,13 +406,13 @@ def build_armature_and_bind(mesh_obj, vert_regions):
                 weights[f"Thigh.{s}"] = 1.0
         elif reg.startswith("shin_"):
             s = reg[-1]
-            t = max(0.0, min(1.0, (0.44 - z) / 0.34))
+            t = max(0.0, min(1.0, (0.44 - z) / 0.345))
             if t < 0.2:
                 b = (0.2 - t) / 0.2 * 0.4
                 weights[f"Thigh.{s}"] = b
                 weights[f"Shin.{s}"] = 1.0 - b
-            elif t > 0.8:
-                b = (t - 0.8) / 0.2 * 0.45
+            elif t > 0.82:
+                b = (t - 0.82) / 0.18 * 0.45
                 weights[f"Shin.{s}"] = 1.0 - b
                 weights[f"Foot.{s}"] = b
             else:
@@ -436,58 +462,60 @@ def create_animations(arm_obj):
         strip.action_frame_end = frame_end
         arm_obj.animation_data.action = None
 
-    # Forward is +Y, so raising leg/arm forward around X is NEGATIVE X rotation
     def anim_idle(t):
         ang = t * math.tau
         breath = math.sin(ang) * 0.025
         pb["Chest"].rotation_euler = (-breath, 0.0, 0.0)
-        pb["UpperArm.R"].rotation_euler = (-0.55, 0.0, -0.08)
-        pb["Forearm.R"].rotation_euler = (-0.55, 0.0, 0.0)
-        pb["UpperArm.L"].rotation_euler = (0.05, 0.0, 0.08)
+        pb["Head"].rotation_euler = (0.0, math.sin(ang * 0.5) * 0.04, 0.0)
+        pb["UpperArm.R"].rotation_euler = (-0.52, 0.0, -0.06)
+        pb["Forearm.R"].rotation_euler = (-0.58, 0.0, 0.0)
+        pb["UpperArm.L"].rotation_euler = (0.04, 0.0, 0.07)
+        pb["Forearm.L"].rotation_euler = (-0.12, 0.0, 0.0)
 
     def anim_walk(t):
         ang = t * math.tau
         s = math.sin(ang)
         c = math.cos(ang)
-        pb["Pelvis"].location = (0.0, 0.0, abs(c) * 0.03)
-        pb["Spine"].rotation_euler = (-0.04, 0.0, s * 0.03)
-        pb["Thigh.L"].rotation_euler = (-s * 0.48, 0.0, 0.0)
-        pb["Shin.L"].rotation_euler = (max(0.0, -s) * 0.45, 0.0, 0.0)
-        pb["Thigh.R"].rotation_euler = (s * 0.48, 0.0, 0.0)
-        pb["Shin.R"].rotation_euler = (max(0.0, s) * 0.45, 0.0, 0.0)
-        pb["UpperArm.L"].rotation_euler = (s * 0.42, 0.0, 0.08)
-        pb["UpperArm.R"].rotation_euler = (-0.65 - s * 0.16, 0.0, -0.06)
-        pb["Forearm.R"].rotation_euler = (-0.52, 0.0, 0.0)
+        pb["Pelvis"].location = (0.0, 0.0, abs(c) * 0.028)
+        pb["Spine"].rotation_euler = (-0.04, 0.0, s * 0.04)
+        pb["Thigh.L"].rotation_euler = (-s * 0.46, 0.0, 0.0)
+        pb["Shin.L"].rotation_euler = (max(0.0, -s) * 0.48, 0.0, 0.0)
+        pb["Thigh.R"].rotation_euler = (s * 0.46, 0.0, 0.0)
+        pb["Shin.R"].rotation_euler = (max(0.0, s) * 0.48, 0.0, 0.0)
+        pb["UpperArm.L"].rotation_euler = (s * 0.38, 0.0, 0.06)
+        pb["Forearm.L"].rotation_euler = (-0.18, 0.0, 0.0)
+        pb["UpperArm.R"].rotation_euler = (-0.62 - s * 0.14, 0.0, -0.05)
+        pb["Forearm.R"].rotation_euler = (-0.54, 0.0, 0.0)
 
     def anim_sprint(t):
         ang = t * math.tau
         s = math.sin(ang)
         c = math.cos(ang)
-        pb["Pelvis"].location = (0.0, 0.0, -0.05 + abs(c) * 0.06)
-        pb["Spine"].rotation_euler = (-0.18, 0.0, s * 0.06)
+        pb["Pelvis"].location = (0.0, 0.0, -0.045 + abs(c) * 0.065)
+        pb["Spine"].rotation_euler = (-0.18, 0.0, s * 0.07)
         pb["Head"].rotation_euler = (0.14, 0.0, 0.0)
-        pb["Thigh.L"].rotation_euler = (-s * 0.85, 0.0, 0.0)
+        pb["Thigh.L"].rotation_euler = (-s * 0.82, 0.0, 0.0)
         pb["Shin.L"].rotation_euler = (max(0.0, -s) * 0.85 + 0.12, 0.0, 0.0)
-        pb["Thigh.R"].rotation_euler = (s * 0.85, 0.0, 0.0)
+        pb["Thigh.R"].rotation_euler = (s * 0.82, 0.0, 0.0)
         pb["Shin.R"].rotation_euler = (max(0.0, s) * 0.85 + 0.12, 0.0, 0.0)
-        pb["UpperArm.L"].rotation_euler = (s * 0.78, 0.0, 0.10)
-        pb["Forearm.L"].rotation_euler = (-0.85, 0.0, 0.0)
-        pb["UpperArm.R"].rotation_euler = (-0.75 - s * 0.35, 0.0, -0.08)
-        pb["Forearm.R"].rotation_euler = (-0.65, 0.0, 0.0)
+        pb["UpperArm.L"].rotation_euler = (s * 0.78, 0.0, 0.08)
+        pb["Forearm.L"].rotation_euler = (-0.88, 0.0, 0.0)
+        pb["UpperArm.R"].rotation_euler = (-0.74 - s * 0.32, 0.0, -0.06)
+        pb["Forearm.R"].rotation_euler = (-0.66, 0.0, 0.0)
 
     def anim_crouch(t):
         ang = t * math.tau
         s = math.sin(ang)
-        pb["Pelvis"].location = (0.0, 0.0, -0.26)
+        pb["Pelvis"].location = (0.0, 0.0, -0.25)
         pb["Spine"].rotation_euler = (-0.22, 0.0, 0.0)
         pb["Head"].rotation_euler = (0.20, 0.0, 0.0)
         pb["Thigh.L"].rotation_euler = (-0.58 - s * 0.25, 0.0, 0.0)
         pb["Shin.L"].rotation_euler = (0.92, 0.0, 0.0)
         pb["Thigh.R"].rotation_euler = (-0.58 + s * 0.25, 0.0, 0.0)
         pb["Shin.R"].rotation_euler = (0.92, 0.0, 0.0)
-        pb["UpperArm.R"].rotation_euler = (-0.55, 0.0, -0.08)
+        pb["UpperArm.R"].rotation_euler = (-0.55, 0.0, -0.06)
         pb["Forearm.R"].rotation_euler = (-0.55, 0.0, 0.0)
-        pb["UpperArm.L"].rotation_euler = (0.12 + s * 0.2, 0.0, 0.08)
+        pb["UpperArm.L"].rotation_euler = (0.12 + s * 0.2, 0.0, 0.06)
 
     push_nla("Idle", 48, anim_idle)
     push_nla("Walk", 28, anim_walk)

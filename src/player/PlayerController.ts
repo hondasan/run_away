@@ -57,12 +57,17 @@ export class PlayerController {
   private pointerLocked = false;
   private exhausted = false;
   private bobPhase = 0;
+  private idleBreathTime = 0;
   private lastStepCycle = 0;
   private hideBaseYaw = 0;
   private walkAnimTime = 0;
   private flickerTimer = 0;
   private breathTimer = 0;
   private flashBurstTimer = 0;
+  private sensitivityMult = 1.0;
+  private shakeTimer = 0;
+  private shakeDuration = 0.001;
+  private shakeIntensity = 0;
   private virtualMoveX = 0;
   private virtualMoveY = 0;
   private touchSprintActive = false;
@@ -338,8 +343,22 @@ export class PlayerController {
     return true;
   }
 
+  public setSensitivityMultiplier(mult: number): void {
+    this.sensitivityMult = Math.max(0.4, Math.min(2.2, mult));
+  }
+
+  public setFlashlightCookie(tex: THREE.Texture): void {
+    this.spotLight.map = tex;
+  }
+
+  public triggerCameraShake(intensity: number, duration: number): void {
+    this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
+    this.shakeDuration = Math.max(0.05, duration);
+    this.shakeTimer = Math.max(this.shakeTimer, duration);
+  }
+
   public applyLookDelta(dx: number, dy: number): void {
-    const sens = 0.0042;
+    const sens = 0.0042 * this.sensitivityMult;
     this.yaw -= dx * sens;
     this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch - dy * sens));
     if (this.hidingSpot) {
@@ -369,7 +388,7 @@ export class PlayerController {
 
   public handleMouseMove(movementX: number, movementY: number, force = false): void {
     if (!this.pointerLocked && !force) return;
-    const sens = 0.0022;
+    const sens = 0.0022 * this.sensitivityMult;
     this.yaw -= movementX * sens;
     this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch - movementY * sens));
 
@@ -425,6 +444,11 @@ export class PlayerController {
     if (this.adrenalineTimer > 0) this.adrenalineTimer = Math.max(0, this.adrenalineTimer - dt);
     if (this.flashCooldown > 0) this.flashCooldown = Math.max(0, this.flashCooldown - dt);
     if (this.flashBurstTimer > 0) this.flashBurstTimer = Math.max(0, this.flashBurstTimer - dt);
+    if (this.shakeTimer > 0) {
+      this.shakeTimer = Math.max(0, this.shakeTimer - dt);
+      if (this.shakeTimer === 0) this.shakeIntensity = 0;
+    }
+    this.idleBreathTime += dt;
 
     if (this.hidingSpot) {
       this.speed = 0;
@@ -538,9 +562,13 @@ export class PlayerController {
     } else if (this.viewMode === 'fps') {
       this.playerGroup.visible = false;
       const eyeH = this.isCrouching ? 1.02 : 1.65;
-      const bobY = this.speed > 0.5 ? Math.sin(this.bobPhase * 2) * (this.isSprinting ? 0.055 : 0.03) : 0;
-      this.camera.position.set(this.x, this.y + eyeH + bobY, this.z);
-      this.camera.rotation.set(this.pitch, this.yaw, 0);
+      const bobY = this.speed > 0.5 ? Math.sin(this.bobPhase * 2) * (this.isSprinting ? 0.055 : 0.03) : Math.sin(this.idleBreathTime * 1.8) * 0.006;
+      const shakeDecay = this.shakeTimer > 0 ? (this.shakeTimer / this.shakeDuration) * this.shakeIntensity : 0;
+      const shakeX = shakeDecay > 0 ? (Math.random() - 0.5) * shakeDecay : 0;
+      const shakeY = shakeDecay > 0 ? (Math.random() - 0.5) * shakeDecay : 0;
+      const strideRoll = this.speed > 0.5 ? Math.sin(this.bobPhase) * (this.isSprinting ? 0.015 : 0.005) : 0;
+      this.camera.position.set(this.x + shakeX, this.y + eyeH + bobY + shakeY, this.z);
+      this.camera.rotation.set(this.pitch, this.yaw, strideRoll);
 
       const targetFov = this.isSprinting ? 78 : 71;
       if (Math.abs(this.camera.fov - targetFov) > 0.1) {
