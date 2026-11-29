@@ -24,6 +24,13 @@ export interface OniHudState {
   pulseCooldown: number;
   pulseActiveTimer: number;
   stunTimer: number;
+  oniLevel: number;
+  oniOrder: 'hunt' | 'defend_station' | 'regroup';
+  beamUnlocked: boolean;
+  beamAwakened: boolean;
+  beamCooldown: number;
+  warpLockTimer: number;
+  nearestStationSurvivorDist: number;
   survivorPositions: { x: number; z: number }[];
   allyPositions: { x: number; z: number }[];
 }
@@ -43,6 +50,8 @@ export interface UiHandlers {
   onTouchFlashStrobe: () => void;
   onTouchOniTeleport: () => void;
   onTouchOniPulse: () => void;
+  onTouchOniBeam: () => void;
+  onTouchOniOrder: () => void;
   onTouchViewToggle: () => void;
   onTouchHideToggle: () => void;
 }
@@ -112,6 +121,8 @@ export class HudAndScreens {
   private touchLightBtn!: HTMLElement;
   private touchFlashBtn!: HTMLElement;
   private touchTeleportBtn!: HTMLElement;
+  private touchOniBeamBtn!: HTMLElement;
+  private touchOniOrderBtn!: HTMLElement;
   private touchViewBtn!: HTMLElement;
   private touchHideBtn!: HTMLElement;
 
@@ -214,11 +225,11 @@ export class HudAndScreens {
 
           <div id="controls-box-oni" class="controls-box hidden">
             <div class="ctrl-item"><kbd>WASD</kbd> 追跡移動 / <kbd>Shift</kbd> 捕獲ダッシュ</div>
-            <div class="ctrl-item"><kbd>T</kbd> 逃走者の死角へ接近ワープ（18秒CT）</div>
-            <div class="ctrl-item"><kbd>Q</kbd> 気配パルス（足跡＆方向感知 / 10秒CT）</div>
-            <div class="ctrl-item"><kbd>V</kbd> FPS/TPS（鬼モデル）/ <kbd>M</kbd> 地図</div>
-            <div class="ctrl-item"><kbd>増え鬼</kbd> 捕獲した逃走者が仲間AI鬼として参戦</div>
-            <div class="ctrl-item"><kbd>勝利</kbd> 逃走者の過半数捕獲（全員捕獲でS）</div>
+            <div class="ctrl-item"><kbd>T</kbd> 空間跳躍（55〜80m先 / 35秒CT・着地硬直）</div>
+            <div class="ctrl-item"><kbd>Q</kbd> 気配パルス（物陰の完全隠密は非感知）</div>
+            <div class="ctrl-item"><kbd>F</kbd> 呪縛ビーム（Lv.2解放） / 覚醒即感染（Lv.4）</div>
+            <div class="ctrl-item"><kbd>G</kbd> 仲間指示（自由包囲／駅封鎖／集結）</div>
+            <div class="ctrl-item"><kbd>増え鬼</kbd> 捕獲で速度＆能力強化・過半数捕獲で勝利</div>
           </div>
 
           <button id="start-btn" class="primary-btn">澄川の深夜へ出る（スタート）</button>
@@ -270,7 +281,9 @@ export class HudAndScreens {
             <button id="touch-crouch-btn" class="touch-btn">しゃがみ</button>
             <button id="touch-light-btn" class="touch-btn active">ライト</button>
             <button id="touch-flash-btn" class="touch-btn flash-btn">閃光Q</button>
-            <button id="touch-teleport-btn" class="touch-btn oni-warp-btn hidden">接近ワープT</button>
+            <button id="touch-teleport-btn" class="touch-btn oni-warp-btn hidden">空間跳躍T</button>
+            <button id="touch-oni-beam-btn" class="touch-btn oni-beam-btn hidden">ビームF</button>
+            <button id="touch-oni-order-btn" class="touch-btn hidden">指示G</button>
             <button id="touch-view-btn" class="touch-btn">視点FPS</button>
             <button id="touch-hide-btn" class="touch-btn hide-btn">隠れる</button>
           </div>
@@ -418,6 +431,8 @@ export class HudAndScreens {
     this.touchLightBtn = this.root.querySelector('#touch-light-btn')!;
     this.touchFlashBtn = this.root.querySelector('#touch-flash-btn')!;
     this.touchTeleportBtn = this.root.querySelector('#touch-teleport-btn')!;
+    this.touchOniBeamBtn = this.root.querySelector('#touch-oni-beam-btn')!;
+    this.touchOniOrderBtn = this.root.querySelector('#touch-oni-order-btn')!;
     this.touchViewBtn = this.root.querySelector('#touch-view-btn')!;
     this.touchHideBtn = this.root.querySelector('#touch-hide-btn')!;
 
@@ -646,13 +661,15 @@ export class HudAndScreens {
     this.touchCrouchBtn.classList.toggle('hidden', isOni);
     this.touchLightBtn.classList.toggle('hidden', isOni);
     this.touchTeleportBtn.classList.toggle('hidden', !isOni);
+    this.touchOniBeamBtn.classList.toggle('hidden', !isOni);
+    this.touchOniOrderBtn.classList.toggle('hidden', !isOni);
 
     this.introTimeEl.textContent = '202X年1月 午前 02:14 ― 札幌市南区 澄川';
     this.introLineEl.textContent = isOni
       ? '終電へ急ぐ逃走者たちを、雪の闇からすべて狩り尽くせ……'
       : '終電を逃した。雪の夜道で、誰かがこちらを見ている……';
     this.spawnGoalHintEl.textContent = isOni
-      ? '逃走者が澄川駅へ入る前に捕獲せよ（[T] 接近ワープ / [Q] 気配パルス）'
+      ? '逃走者が澄川駅へ入る前に捕獲せよ（[T] 跳躍 / [Q] パルス / [F] ビーム / [G] 指示）'
       : '澄川駅を目指せ（右上の澄川マップ・上部コンパスで方角確認）';
 
     this.cinematicIntroEl.classList.remove('hidden');
@@ -811,6 +828,24 @@ export class HudAndScreens {
       { passive: false }
     );
 
+    this.touchOniBeamBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        handlers.onTouchOniBeam();
+      },
+      { passive: false }
+    );
+
+    this.touchOniOrderBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        handlers.onTouchOniOrder();
+      },
+      { passive: false }
+    );
+
     this.touchViewBtn.addEventListener(
       'touchstart',
       (e) => {
@@ -954,6 +989,12 @@ export class HudAndScreens {
       if (oniState.stunTimer > 0) {
         statusMsg = '逃走者の閃光を浴びた！少しひるんでいる…';
         statusTone = 'flash';
+      } else if (oniState.warpLockTimer > 0.05) {
+        statusMsg = `空間跳躍着地！（あと${oniState.warpLockTimer.toFixed(1)}sで移動可能）`;
+        statusTone = 'flash';
+      } else if (oniState.nearestStationSurvivorDist < 72) {
+        statusMsg = `警告：逃走者が澄川駅へ接近中！（駅まで 約${Math.ceil(oniState.nearestStationSurvivorDist)}m）`;
+        statusTone = 'danger';
       } else if (oniState.pulseActiveTimer > 0) {
         statusMsg = `気配パルス発動中（残り${Math.ceil(oniState.pulseActiveTimer)}s）：光る足跡と波紋を追え！`;
         statusTone = 'danger';
@@ -1023,10 +1064,25 @@ export class HudAndScreens {
           : oniState.pulseCooldown > 0.2
             ? `${Math.ceil(oniState.pulseCooldown)}s`
             : '準備完了';
+      const beamName = oniState.beamAwakened ? '覚醒ビーム' : '呪縛ビーム';
+      const beamTxt = !oniState.beamUnlocked
+        ? 'Lv.2解放'
+        : oniState.beamCooldown > 0.2
+          ? `${Math.ceil(oniState.beamCooldown)}s`
+          : oniState.beamAwakened
+            ? '即感染OK'
+            : '準備完了';
+      const beamReady = oniState.beamUnlocked && oniState.beamCooldown <= 0.2;
+      const orderTxt =
+        oniState.oniOrder === 'defend_station' ? '駅封鎖' : oniState.oniOrder === 'regroup' ? '集結' : '自由包囲';
+
       this.statusEl.innerHTML = [
-        `<span class="hud-pill">[V] ${viewMode.toUpperCase()}</span>`,
-        `<span class="hud-pill ${oniState.teleportCooldown <= 0.2 ? 'ready' : ''}">[T] 接近ワープ: ${warpTxt}</span>`,
+        `<span class="hud-pill ready">感染Lv.${oniState.oniLevel}</span>`,
+        `<span class="hud-pill ${oniState.teleportCooldown <= 0.2 ? 'ready' : ''}">[T] 空間跳躍: ${warpTxt}</span>`,
         `<span class="hud-pill ${oniState.pulseCooldown <= 0.2 ? 'ready' : ''}">[Q] 気配パルス: ${pulseTxt}</span>`,
+        `<span class="hud-pill ${beamReady ? 'ready' : ''}">[F] ${beamName}: ${beamTxt}</span>`,
+        `<span class="hud-pill">[G] 仲間指示: ${orderTxt}</span>`,
+        `<span class="hud-pill">[V] ${viewMode.toUpperCase()}</span>`,
         `<span class="hud-pill">[M] 地図: ${mapLabel}</span>`,
       ].join('');
 
@@ -1040,7 +1096,17 @@ export class HudAndScreens {
         const warpReady = oniState.teleportCooldown <= 0.2;
         this.touchTeleportBtn.classList.toggle('cooldown', !warpReady);
         this.touchTeleportBtn.textContent =
-          oniState.teleportCooldown > 0.2 ? `ワープ ${Math.ceil(oniState.teleportCooldown)}s` : '接近ワープT';
+          oniState.teleportCooldown > 0.2 ? `跳躍 ${Math.ceil(oniState.teleportCooldown)}s` : '空間跳躍T';
+        this.touchOniBeamBtn.classList.toggle('ready', beamReady);
+        this.touchOniBeamBtn.classList.toggle('cooldown', !beamReady);
+        this.touchOniBeamBtn.textContent = !oniState.beamUnlocked
+          ? 'ビームLv2'
+          : oniState.beamCooldown > 0.2
+            ? `ビーム ${Math.ceil(oniState.beamCooldown)}s`
+            : oniState.beamAwakened
+              ? '覚醒ビームF'
+              : '呪縛ビームF';
+        this.touchOniOrderBtn.textContent = `指示:${orderTxt}`;
       }
       this.vignetteEl.style.boxShadow =
         oniState.stunTimer > 0

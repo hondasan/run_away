@@ -22,24 +22,24 @@ export class ChaserMesh {
   private activeActionName = '';
 
   constructor(skinPbr?: PBRTextureSet, chaserGltf?: GLTF | null) {
-    // 暗い雪夜でもシルエットが浮かぶ冷色リムライト
-    const rimLight = new THREE.PointLight(0x8bb6ff, 2.4, 4.2, 1.6);
-    rimLight.position.set(0, 2.45, -0.85);
-    this.group.add(rimLight);
-
     if (chaserGltf) {
       const root = SkeletonUtils.clone(chaserGltf.scene);
       root.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
           const mesh = obj as THREE.Mesh;
-          mesh.castShadow = true;
+          mesh.castShadow = false;
           mesh.receiveShadow = true;
-          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-          for (const m of mats) {
-            if (m instanceof THREE.MeshStandardMaterial) {
-              m.envMapIntensity = 1.6;
-            }
-          }
+          const applyRim = (m: THREE.Material): THREE.Material => {
+            if (!(m instanceof THREE.MeshStandardMaterial)) return m;
+            const cloned = m.clone();
+            cloned.envMapIntensity = 1.75;
+            cloned.emissive.setHex(0x131d36);
+            cloned.emissiveIntensity = 0.35;
+            return cloned;
+          };
+          mesh.material = Array.isArray(mesh.material)
+            ? mesh.material.map(applyRim)
+            : applyRim(mesh.material);
         }
       });
       this.group.add(root);

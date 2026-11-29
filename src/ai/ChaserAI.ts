@@ -59,6 +59,7 @@ export class ChaserAI {
     this.navGraph = navGraph;
     this.collision = collision;
     this.settings = settings;
+    this.repathTimer = Math.random() * 0.45;
     this.pickRandomPatrolTarget();
   }
 
@@ -110,13 +111,24 @@ export class ChaserAI {
    * ディレクター制御により、未遭遇が続いたときにプレイヤー前方の離れた道路へ巡回先を切り替える。
    */
   public steerPatrolNearPlayer(playerX: number, playerZ: number): void {
-    if (this.state !== 'PATROL') return;
+    this.steerPatrolToZone(playerX, playerZ, 95, 165);
+  }
+
+  /**
+   * 戦術指示（澄川駅周辺封鎖／指定エリア周辺集結）に応じて巡回目標をゾーン内ノードへ切り替える。
+   */
+  public steerPatrolToZone(centerX: number, centerZ: number, minR = 10, maxR = 40): void {
+    if (this.state === 'CHASE' || this.state === 'BREACH_HIDE') return;
     const candidates = this.navGraph.nodes.filter((n) => {
-      const d = Math.hypot(n.x - playerX, n.z - playerZ);
-      return d >= 95 && d <= 165;
+      const d = Math.hypot(n.x - centerX, n.z - centerZ);
+      return d >= minR && d <= maxR;
     });
-    if (candidates.length === 0) return;
-    const target = candidates[Math.floor(Math.random() * candidates.length)];
+    const pool =
+      candidates.length > 0
+        ? candidates
+        : this.navGraph.nodes.filter((n) => Math.hypot(n.x - centerX, n.z - centerZ) <= maxR + 40);
+    if (pool.length === 0) return;
+    const target = pool[Math.floor(Math.random() * pool.length)];
     const startId = this.navGraph.findNearestNode(this.x, this.z);
     this.path = this.navGraph.findPath(startId, target.id);
     this.pathIndex = 0;

@@ -14,6 +14,8 @@ export interface PlayerCallbacks {
   onFlashStrobe?: () => void;
   onOniTeleport?: () => void;
   onOniPulse?: () => void;
+  onOniBeam?: () => void;
+  onOniOrderCycle?: () => void;
   onEnterHide?: (spot: HidingSpotData) => void;
   onExitHide?: () => void;
   onViewModeChange?: (mode: ViewMode) => void;
@@ -38,6 +40,8 @@ export class PlayerController {
   public flashCooldown = 0;
   public readonly flashMaxCooldown = 25;
   public oniStunTimer = 0;
+  public warpLockTimer = 0;
+  private oniSpeedMult = 1.0;
 
   private readonly camera: THREE.PerspectiveCamera;
   private readonly mapData: MapData;
@@ -349,6 +353,16 @@ export class PlayerController {
     this.syncVisuals(999, false, 0.016);
   }
 
+  public applyWarpLock(durationSec: number): void {
+    this.warpLockTimer = Math.max(this.warpLockTimer, durationSec);
+    this.isSprinting = false;
+    this.speed = 0;
+  }
+
+  public setOniSpeedMultiplier(mult: number): void {
+    this.oniSpeedMult = Math.max(1.0, Math.min(1.4, mult));
+  }
+
   public applyStun(durationSec: number): void {
     this.oniStunTimer = Math.max(this.oniStunTimer, durationSec);
     this.triggerCameraShake(0.04, 0.25);
@@ -372,6 +386,8 @@ export class PlayerController {
     this.flashCooldown = 0;
     this.flashBurstTimer = 0;
     this.oniStunTimer = 0;
+    this.warpLockTimer = 0;
+    this.oniSpeedMult = 1.0;
     this.virtualMoveX = 0;
     this.virtualMoveY = 0;
     this.touchSprintActive = false;
@@ -466,7 +482,11 @@ export class PlayerController {
   public handleKeyDown(code: string): void {
     this.keys.add(code);
     if (code === 'KeyF') {
-      this.toggleFlashlight();
+      if (this.role === 'oni') {
+        this.callbacks.onOniBeam?.();
+      } else {
+        this.toggleFlashlight();
+      }
     } else if (code === 'KeyV') {
       this.toggleViewMode();
     } else if (code === 'KeyE') {
@@ -479,6 +499,8 @@ export class PlayerController {
       }
     } else if (code === 'KeyT' && this.role === 'oni') {
       this.callbacks.onOniTeleport?.();
+    } else if (code === 'KeyG' && this.role === 'oni') {
+      this.callbacks.onOniOrderCycle?.();
     }
   }
 
@@ -546,6 +568,7 @@ export class PlayerController {
     if (this.flashCooldown > 0) this.flashCooldown = Math.max(0, this.flashCooldown - dt);
     if (this.flashBurstTimer > 0) this.flashBurstTimer = Math.max(0, this.flashBurstTimer - dt);
     if (this.oniStunTimer > 0) this.oniStunTimer = Math.max(0, this.oniStunTimer - dt);
+    if (this.warpLockTimer > 0) this.warpLockTimer = Math.max(0, this.warpLockTimer - dt);
     if (this.shakeTimer > 0) {
       this.shakeTimer = Math.max(0, this.shakeTimer - dt);
       if (this.shakeTimer === 0) this.shakeIntensity = 0;
@@ -556,6 +579,15 @@ export class PlayerController {
       this.speed = 0;
       this.noiseLevel = 0.02;
       this.stamina = Math.min(100, this.stamina + 26 * dt);
+      this.syncVisuals(nearestChaserDist, flickerOnNear, dt);
+      return;
+    }
+
+    if (this.warpLockTimer > 0) {
+      this.speed = 0;
+      this.isSprinting = false;
+      this.noiseLevel = 0.05;
+      this.stamina = Math.min(100, this.stamina + 18 * dt);
       this.syncVisuals(nearestChaserDist, flickerOnNear, dt);
       return;
     }
@@ -618,7 +650,7 @@ export class PlayerController {
 
       let baseSpeed =
         this.role === 'oni'
-          ? (this.isSprinting ? 8.15 : 4.85) * inputMag
+          ? (this.isSprinting ? 8.15 : 4.85) * this.oniSpeedMult * inputMag
           : (this.isCrouching ? 2.3 : this.isSprinting ? 7.6 : 4.4) * inputMag;
       if (this.adrenalineTimer > 0 && !this.isCrouching) {
         baseSpeed *= 1.07;
@@ -800,6 +832,7 @@ export class PlayerController {
 
     if (this.role === 'oni') {
       this.spotLight.intensity = 0;
+      this.spotLight.castShadow = false;
       this.beamCone.visible = false;
       this.oniVisionLight.intensity = this.oniStunTimer > 0 ? 4 : 15;
       this.oniVisionLight.position.set(this.x + forwardX * 2.5, this.y + 2.3, this.z + forwardZ * 2.5);
@@ -823,6 +856,7 @@ export class PlayerController {
     const lightOriginZ = this.z + (this.viewMode === 'tps' ? -Math.sin(this.yaw) * 0.28 : 0);
 
     this.spotLight.intensity = lightIntensity;
+    this.spotLight.castShadow = lightIntensity > 0.5;
     this.spotLight.position.set(lightOriginX, lightOriginY, lightOriginZ);
     this.spotTarget.position.set(
       lightOriginX + forwardX * 12,

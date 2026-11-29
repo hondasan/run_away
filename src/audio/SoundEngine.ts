@@ -568,6 +568,53 @@ export class SoundEngine {
     });
   }
 
+  public playOniBeam(awakened: boolean): void {
+    if (!this.ctx || !this.noiseBuffer) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(awakened ? 420 : 280, now);
+    osc.frequency.exponentialRampToValueAtTime(65, now + 0.34);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.18, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    osc.connect(g);
+    g.connect(this.out);
+    osc.start(now);
+    osc.stop(now + 0.38);
+
+    const sub = this.ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(110, now);
+    sub.frequency.exponentialRampToValueAtTime(32, now + 0.28);
+    const sg = this.ctx.createGain();
+    sg.gain.setValueAtTime(0.2, now);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+    sub.connect(sg);
+    sg.connect(this.out);
+    sub.start(now);
+    sub.stop(now + 0.32);
+  }
+
+  public playOniLevelUp(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    [164.81, 246.94, 329.63].forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const t = now + idx * 0.08;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.12, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      osc.connect(g);
+      g.connect(this.out);
+      osc.start(t);
+      osc.stop(t + 0.48);
+    });
+  }
+
   private triggerHeartbeat(volume: number): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;

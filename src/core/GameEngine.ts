@@ -13,6 +13,7 @@ import { SurvivorMesh } from '../ai/SurvivorMesh';
 import { SoundEngine } from '../audio/SoundEngine';
 import { BreathSystem } from '../effects/BreathSystem';
 import { FootprintSystem } from '../effects/FootprintSystem';
+import { OniBeamEffect } from '../effects/OniBeamEffect';
 import { SnowSystem } from '../effects/SnowSystem';
 import { CollisionSystem } from '../physics/CollisionSystem';
 import { PlayerController } from '../player/PlayerController';
@@ -106,6 +107,8 @@ export class GameEngine {
   private playerGltfAsset: GLTF | null = null;
   private footprints: FootprintSystem | null = null;
   private breaths: BreathSystem | null = null;
+  private oniBeamEffect: OniBeamEffect | null = null;
+  private survivorLightPool: THREE.PointLight[] = [];
 
   private elapsedSec = 0;
   private startAddress = '';
@@ -124,6 +127,11 @@ export class GameEngine {
   private oniTeleportCooldown = 0;
   private oniPulseCooldown = 0;
   private oniPulseActiveTimer = 0;
+  private oniBeamCooldown = 0;
+  private oniLevel = 1;
+  private oniOrder: 'hunt' | 'defend_station' | 'regroup' = 'hunt';
+  private allyOrderTimer = 0;
+  private stationWarnCooldown = 0;
   private infectedCount = 0;
   private escapedCount = 0;
   private playerTrail: TrailPoint[] = [];
@@ -193,6 +201,8 @@ export class GameEngine {
       onTouchFlashStrobe: () => this.player?.triggerFlashStrobe(),
       onTouchOniTeleport: () => this.handleOniTeleport(),
       onTouchOniPulse: () => this.handleOniSensePulse(),
+      onTouchOniBeam: () => this.handleOniBeam(),
+      onTouchOniOrder: () => this.handleOniOrderCycle(),
       onTouchViewToggle: () => this.player?.toggleViewMode(),
       onTouchHideToggle: () => this.player?.toggleHide(),
     });
@@ -254,6 +264,8 @@ export class GameEngine {
         onFlashStrobe: () => this.handleFlashStrobe(),
         onOniTeleport: () => this.handleOniTeleport(),
         onOniPulse: () => this.handleOniSensePulse(),
+        onOniBeam: () => this.handleOniBeam(),
+        onOniOrderCycle: () => this.handleOniOrderCycle(),
         onEnterHide: (spot) => {
           this.hides++;
           this.sound.playHideToggle();
@@ -273,6 +285,12 @@ export class GameEngine {
     this.snow = new SnowSystem(this.scene, this.textures.getSnowParticleTexture(), 3800);
     this.footprints = new FootprintSystem(this.scene);
     this.breaths = new BreathSystem(this.scene);
+    this.oniBeamEffect = new OniBeamEffect(this.scene);
+    for (let i = 0; i < 2; i++) {
+      const l = new THREE.PointLight(0xffeacc, 0, 13.5, 1.7);
+      this.scene.add(l);
+      this.survivorLightPool.push(l);
+    }
 
     this.phase = 'title';
     this.ui.showTitle();
@@ -466,10 +484,16 @@ export class GameEngine {
     this.oniTeleportCooldown = 0;
     this.oniPulseCooldown = 0;
     this.oniPulseActiveTimer = 0;
+    this.oniBeamCooldown = 0;
+    this.oniLevel = 1;
+    this.oniOrder = 'hunt';
+    this.allyOrderTimer = 0;
+    this.stationWarnCooldown = 0;
     this.infectedCount = 0;
     this.escapedCount = 0;
     this.eventMarkers = [];
     this.jumpscareTarget = null;
+    for (const l of this.survivorLightPool) l.intensity = 0;
 
     this.phase = 'playing';
     this.ui.showPlaying(this.startAddress, mode);
@@ -495,6 +519,7 @@ export class GameEngine {
     this.survivors = [];
     this.footprints?.clear();
     this.breaths?.clear();
+    for (const l of this.survivorLightPool) l.intensity = 0;
     this.sound.updateProximity(0.016, false, 999, 0, false);
     this.ui.showTitle();
     if (document.pointerLockElement) {
@@ -672,19 +697,21 @@ export class GameEngine {
   private handleOniTeleport(): void {
     if (this.mode !== 'oni' || this.phase !== 'playing') return;
     if (this.oniTeleportCooldown > 0) {
-      this.ui.showChaseToast(`接近ワープ準備中（あと${Math.ceil(this.oniTeleportCooldown)}秒）`, 'flash', 1.3);
+      this.ui.showChaseToast(`空間跳躍準備中（あと${Math.ceil(this.oniTeleportCooldown)}秒）`, 'flash', 1.3);
       return;
     }
     const active = this.survivors.filter((s) => s.ai.isActive());
     if (active.length === 0) return;
 
-    // 駅へ最も近い、または捕獲可能な逃走者を優先ターゲットにする
+    // 隠密中でない逃走者を優先し、その中で駅へ最も近い対象を選ぶ
+    const nonHidden = active.filter((s) => !s.ai.isHidden());
+    const targetPool = nonHidden.length > 0 ? nonHidden : active;
     const goal = this.stationCtrl.goalPosition;
-    active.sort(
+    targetPool.sort(
       (a, b) =>
         Math.hypot(a.ai.x - goal.x, a.ai.z - goal.z) - Math.hypot(b.ai.x - goal.x, b.ai.z - goal.z)
     );
-    const target = active[0].ai;
+    const target = targetPool[0].ai;
     const targetFwdX = Math.sin(target.yaw);
     const targetFwdZ = Math.cos(target.yaw);
 
@@ -692,13 +719,12 @@ export class GameEngine {
     let bestScore = -Infinity;
     for (const n of this.navGraph.nodes) {
       const d = Math.hypot(n.x - target.x, n.z - target.z);
-      if (d < 26 || d > 52) continue;
-      if (Math.hypot(n.x - goal.x, n.z - goal.z) < 18) continue;
+      if (d < 55 || d > 80) continue;
+      if (Math.hypot(n.x - goal.x, n.z - goal.z) < 24) continue;
       const dx = (n.x - target.x) / (d || 1);
       const dz = (n.z - target.z) / (d || 1);
       const inFrontDot = dx * targetFwdX + dz * targetFwdZ;
-      // 30〜45m かつ視界外の死角道路ノードを優先
-      const distScore = 1 - Math.abs(d - 36) / 24;
+      const distScore = 1 - Math.abs(d - 66) / 30;
       const blindSpotScore = inFrontDot < 0.25 ? 1.5 : 0.2;
       const score = distScore + blindSpotScore;
       if (score > bestScore) {
@@ -709,12 +735,20 @@ export class GameEngine {
 
     const facingYaw = Math.atan2(-(target.x - bestNode.x), -(target.z - bestNode.z));
     this.player.teleportTo(bestNode.x, bestNode.z, facingYaw);
+    this.player.applyWarpLock(1.5);
     this.prevPlayerX = bestNode.x;
     this.prevPlayerZ = bestNode.z;
-    this.oniTeleportCooldown = 18;
+    this.oniTeleportCooldown = Math.max(29, 35 - (this.oniLevel - 1) * 1.2);
+
+    for (const s of active) {
+      if (Math.hypot(s.ai.x - bestNode.x, s.ai.z - bestNode.z) < 95) {
+        s.ai.notifyWarpAlert(bestNode.x, bestNode.z);
+      }
+    }
+
     this.sound.playOniTeleport();
     this.ui.triggerScreenFlash();
-    this.ui.showChaseToast('接近ワープ！逃走者の近くの死角道路へ転移した', 'flash', 2.1);
+    this.ui.showChaseToast('空間跳躍！1.5秒後に移動可能（付近の逃走者が気配に気づいた！）', 'flash', 2.4);
   }
 
   private handleOniSensePulse(): void {
@@ -723,10 +757,136 @@ export class GameEngine {
       this.ui.showChaseToast(`気配パルス準備中（あと${Math.ceil(this.oniPulseCooldown)}秒）`, 'flash', 1.3);
       return;
     }
-    this.oniPulseCooldown = 10;
-    this.oniPulseActiveTimer = 6.0;
+    this.oniPulseCooldown = Math.max(7.5, 10 - (this.oniLevel - 1) * 0.5);
+    this.oniPulseActiveTimer = Math.min(8.5, 6.0 + (this.oniLevel - 1) * 0.5);
     this.sound.playOniPulse();
-    this.ui.showChaseToast('気配パルス発動！逃走者の足跡と方向が浮かび上がる', 'danger', 2.4);
+    this.ui.showChaseToast('気配パルス発動！（物陰の完全隠密は反応しない）', 'danger', 2.4);
+  }
+
+  private handleOniBeam(): void {
+    if (this.mode !== 'oni' || this.phase !== 'playing') return;
+    if (this.oniLevel < 2) {
+      this.ui.showChaseToast('呪縛ビームは 感染Lv.2（1人捕獲）で解放されます', 'flash', 2.0);
+      return;
+    }
+    if (this.oniBeamCooldown > 0) {
+      this.ui.showChaseToast(`ビーム再充填中（あと${Math.ceil(this.oniBeamCooldown)}秒）`, 'flash', 1.3);
+      return;
+    }
+
+    const awakened = this.oniLevel >= 4;
+    const beamRange = awakened ? 60 : 46;
+    const ox = this.player.x;
+    const oy = this.player.y + 1.85;
+    const oz = this.player.z;
+    const dirX = -Math.sin(this.player.yaw) * Math.cos(this.player.pitch);
+    const dirY = Math.sin(this.player.pitch);
+    const dirZ = -Math.cos(this.player.yaw) * Math.cos(this.player.pitch);
+    const wallDist = this.collision.raycastDistance(ox, oy, oz, dirX, dirY, dirZ, beamRange);
+
+    let hitEntry: { ai: SurvivorAI; mesh: SurvivorMesh; stepAccum: number } | null = null;
+    let hitProj = wallDist;
+    for (const entry of this.survivors) {
+      if (!entry.ai.isActive()) continue;
+      const vx = entry.ai.x - ox;
+      const vy = entry.ai.y + 1.15 - oy;
+      const vz = entry.ai.z - oz;
+      const proj = vx * dirX + vy * dirY + vz * dirZ;
+      if (proj <= 0.5 || proj > wallDist + 0.6) continue;
+      const px = vx - dirX * proj;
+      const py = vy - dirY * proj;
+      const pz = vz - dirZ * proj;
+      const perp = Math.hypot(px, py, pz);
+      if (perp < 1.35 && proj < hitProj) {
+        hitProj = proj;
+        hitEntry = entry;
+      }
+    }
+
+    const endPos = new THREE.Vector3(ox + dirX * hitProj, oy + dirY * hitProj, oz + dirZ * hitProj);
+    this.oniBeamEffect?.fire(new THREE.Vector3(ox, oy, oz), endPos, awakened);
+    this.sound.playOniBeam(awakened);
+    this.oniBeamCooldown = awakened ? 12 : 14;
+
+    if (!hitEntry) {
+      this.ui.showChaseToast(awakened ? '覚醒ビーム発射！（外れた）' : '呪縛ビーム発射！（外れた）', 'flash', 1.5);
+      return;
+    }
+
+    if (awakened) {
+      this.infectSurvivorEntry(hitEntry, '覚醒ビーム直撃！！逃走者を即座に感染させた！');
+    } else {
+      hitEntry.ai.applySnare(3.5);
+      this.ui.showChaseToast('呪縛ビーム命中！3.5秒間 足止め＆隠れ解除！', 'danger', 2.4);
+    }
+  }
+
+  private handleOniOrderCycle(): void {
+    if (this.mode !== 'oni' || this.phase !== 'playing') return;
+    this.oniOrder =
+      this.oniOrder === 'hunt' ? 'defend_station' : this.oniOrder === 'defend_station' ? 'regroup' : 'hunt';
+    this.allyOrderTimer = 0;
+
+    if (this.oniOrder === 'defend_station') {
+      const goal = this.stationCtrl.goalPosition;
+      for (const c of this.chasers) {
+        if (c.ai.state !== 'CHASE' && c.ai.state !== 'BREACH_HIDE') {
+          c.ai.steerPatrolToZone(goal.x, goal.z, 12, 42);
+        }
+      }
+      this.ui.showChaseToast('仲間鬼へ指示：澄川駅周辺を封鎖せよ！', 'flash', 2.2);
+    } else if (this.oniOrder === 'regroup') {
+      for (const c of this.chasers) {
+        if (c.ai.state !== 'CHASE' && c.ai.state !== 'BREACH_HIDE') {
+          c.ai.steerPatrolToZone(this.player.x, this.player.z, 8, 28);
+        }
+      }
+      this.ui.showChaseToast('仲間鬼へ指示：自分周辺へ集結せよ！', 'flash', 2.2);
+    } else {
+      this.ui.showChaseToast('仲間鬼へ指示：自由包囲（索敵＆追跡）！', 'safe', 2.0);
+    }
+  }
+
+  private infectSurvivorEntry(
+    entry: { ai: SurvivorAI; mesh: SurvivorMesh; stepAccum: number },
+    toastMsg: string
+  ): void {
+    const s = entry.ai;
+    s.markInfected();
+    this.infectedCount++;
+    this.scene.remove(entry.mesh.group);
+    this.eventMarkers.push({ x: s.x, z: s.z, kind: 'infect' });
+
+    const skinPbr = this.textures.getChaserSkinPBR();
+    const oniCfg = {
+      ...DIFFICULTY_CONFIG.hard,
+      chaserWalkSpeed: 3.9,
+      chaserChaseSpeed: 6.35,
+      visionRange: 30,
+      hearingRunRange: 32,
+    };
+    const ai = new ChaserAI(s.x, s.z, this.mapData, this.navGraph, this.collision, oniCfg);
+    const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
+    this.scene.add(mesh.group);
+    this.chasers.push({ ai, mesh, stepAccum: 0 });
+    this.chaserTrails.push([{ x: s.x, z: s.z }]);
+    this.sound.playInfectionConvert();
+
+    const prevLevel = this.oniLevel;
+    this.oniLevel = 1 + this.infectedCount;
+    this.player.setOniSpeedMultiplier(Math.min(1.18, 1 + (this.oniLevel - 1) * 0.045));
+    if (this.oniLevel > prevLevel) {
+      this.sound.playOniLevelUp();
+      if (this.oniLevel === 2) {
+        this.ui.showChaseToast('感染Lv.2 到達！[F] 呪縛ビーム解放！', 'danger', 2.9);
+        return;
+      }
+      if (this.oniLevel === 4) {
+        this.ui.showChaseToast('感染Lv.4 覚醒！[F] ビームが直撃即感染に進化！', 'danger', 3.1);
+        return;
+      }
+    }
+    this.ui.showChaseToast(toastMsg, 'safe', 2.6);
   }
 
   private updatePlaying(dt: number): void {
@@ -735,6 +895,8 @@ export class GameEngine {
     if (this.oniTeleportCooldown > 0) this.oniTeleportCooldown = Math.max(0, this.oniTeleportCooldown - dt);
     if (this.oniPulseCooldown > 0) this.oniPulseCooldown = Math.max(0, this.oniPulseCooldown - dt);
     if (this.oniPulseActiveTimer > 0) this.oniPulseActiveTimer = Math.max(0, this.oniPulseActiveTimer - dt);
+    if (this.oniBeamCooldown > 0) this.oniBeamCooldown = Math.max(0, this.oniBeamCooldown - dt);
+    if (this.stationWarnCooldown > 0) this.stationWarnCooldown = Math.max(0, this.stationWarnCooldown - dt);
 
     let nearestDist = Infinity;
     let nearestChaser: ChaserAI | null = null;
@@ -858,6 +1020,7 @@ export class GameEngine {
 
     this.footprints?.update(dt, this.mode === 'oni', this.oniPulseActiveTimer > 0);
     this.breaths?.update(dt, this.camera.position.x, this.camera.position.y, this.camera.position.z);
+    this.oniBeamEffect?.update(dt);
 
     this.trailSampleTimer += dt;
     if (this.trailSampleTimer >= 0.8) {
@@ -941,6 +1104,14 @@ export class GameEngine {
     const nearbyHide = this.mode === 'escape' && !this.player.hidingSpot ? this.player.getNearestHidingSpot(3.0) : null;
     const location = this.mapData.getLocationContext(this.player.x, this.player.z);
     const activeSurvivors = this.survivors.filter((s) => s.ai.isActive());
+    let nearestStationDist = 999;
+    if (this.mode === 'oni') {
+      const g = this.stationCtrl.goalPosition;
+      for (const s of activeSurvivors) {
+        const dg = Math.hypot(s.ai.x - g.x, s.ai.z - g.z);
+        if (dg < nearestStationDist) nearestStationDist = dg;
+      }
+    }
     const oniHud: OniHudState | undefined =
       this.mode === 'oni'
         ? {
@@ -952,7 +1123,16 @@ export class GameEngine {
             pulseCooldown: this.oniPulseCooldown,
             pulseActiveTimer: this.oniPulseActiveTimer,
             stunTimer: this.player.oniStunTimer,
-            survivorPositions: activeSurvivors.map((s) => ({ x: s.ai.x, z: s.ai.z })),
+            oniLevel: this.oniLevel,
+            oniOrder: this.oniOrder,
+            beamUnlocked: this.oniLevel >= 2,
+            beamAwakened: this.oniLevel >= 4,
+            beamCooldown: this.oniBeamCooldown,
+            warpLockTimer: this.player.warpLockTimer,
+            nearestStationSurvivorDist: nearestStationDist,
+            survivorPositions: activeSurvivors
+              .filter((s) => !s.ai.isHidden())
+              .map((s) => ({ x: s.ai.x, z: s.ai.z })),
             allyPositions: this.chasers.map((c) => ({ x: c.ai.x, z: c.ai.z })),
           }
         : undefined;
@@ -998,31 +1178,26 @@ export class GameEngine {
       ...this.chasers.map((c) => ({ x: c.ai.x, y: c.ai.y, z: c.ai.z })),
     ];
 
-    const skinPbr = this.textures.getChaserSkinPBR();
-    const oniCfg = {
-      ...DIFFICULTY_CONFIG.hard,
-      chaserWalkSpeed: 3.9,
-      chaserChaseSpeed: 6.35,
-      visionRange: 30,
-      hearingRunRange: 32,
-    };
-
-    const spawnAllyAt = (x: number, z: number) => {
-      const ai = new ChaserAI(x, z, this.mapData, this.navGraph, this.collision, oniCfg);
-      const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
-      this.scene.add(mesh.group);
-      this.chasers.push({ ai, mesh, stepAccum: 0 });
-      this.chaserTrails.push([{ x, z }]);
-    };
-
     // 1. 逃走者AIの更新と捕獲・駅到達判定
     const distSorted = this.survivors
+      .filter((s) => s.ai.isActive())
       .map((s) => ({
         s,
         d: Math.hypot(s.ai.x - this.player.x, s.ai.z - this.player.z),
       }))
       .sort((a, b) => a.d - b.d);
-    const topLightIds = new Set(distSorted.slice(0, 2).map((item) => item.s.ai.id));
+
+    // 固定2灯のプールを最寄りのライトON逃走者に割り当て（PointLight増減によるシェーダー再コンパイルを防止）
+    for (let i = 0; i < this.survivorLightPool.length; i++) {
+      const light = this.survivorLightPool[i];
+      const item = distSorted[i];
+      if (item && item.s.ai.flashlightOn && item.d < 48) {
+        light.intensity = 6.5;
+        light.position.set(item.s.ai.x, item.s.ai.y + 1.48, item.s.ai.z);
+      } else {
+        light.intensity = 0;
+      }
+    }
 
     for (const entry of this.survivors) {
       const s = entry.ai;
@@ -1065,23 +1240,24 @@ export class GameEngine {
         continue;
       }
 
-      const caughtByPlayer = Math.hypot(s.x - this.player.x, s.z - this.player.z) < 2.15;
-      const caughtByAlly = this.chasers.some((c) => Math.hypot(s.x - c.ai.x, s.z - c.ai.z) < 1.9);
+      const dGoal = Math.hypot(s.x - goal.x, s.z - goal.z);
+      if (dGoal < 72 && this.stationWarnCooldown <= 0) {
+        this.stationWarnCooldown = 14;
+        this.ui.showChaseToast('警告：逃走者が澄川駅（約70m圏内）に接近中！', 'danger', 2.4);
+      }
+
+      // 隠密中の逃走者は 3.0m 以内で引きずり出して強制感染
+      const playerCatchDist = s.isHidden() ? 3.0 : 2.15;
+      const caughtByPlayer = Math.hypot(s.x - this.player.x, s.z - this.player.z) < playerCatchDist;
+      const caughtByAlly = this.chasers.some((c) => Math.hypot(s.x - c.ai.x, s.z - c.ai.z) < (s.isHidden() ? 2.4 : 1.9));
       if (caughtByPlayer || caughtByAlly) {
-        s.markInfected();
-        this.infectedCount++;
-        this.scene.remove(entry.mesh.group);
-        this.eventMarkers.push({ x: s.x, z: s.z, kind: 'infect' });
-        spawnAllyAt(s.x, s.z);
-        this.sound.playInfectionConvert();
-        const remain = this.activeSurvivorCount - this.infectedCount - this.escapedCount;
-        this.ui.showChaseToast(
-          caughtByPlayer
+        const remain = this.activeSurvivorCount - (this.infectedCount + 1) - this.escapedCount;
+        const msg = s.isHidden() && caughtByPlayer
+          ? `物陰から引きずり出して感染させた！（残り ${remain}人）`
+          : caughtByPlayer
             ? `捕獲成功！仲間鬼が増えた！（残り逃走 ${remain}人）`
-            : `仲間鬼が1人捕獲して感染させた！（残り ${remain}人）`,
-          'safe',
-          2.6
-        );
+            : `仲間鬼が1人捕獲して感染させた！（残り ${remain}人）`;
+        this.infectSurvivorEntry(entry, msg);
         continue;
       }
 
@@ -1094,14 +1270,20 @@ export class GameEngine {
         s.speed,
         s.state === 'HIDE',
         s.flashlightOn,
-        topLightIds.has(s.id),
-        this.oniPulseActiveTimer > 0
+        this.oniPulseActiveTimer > 0 && !s.isHidden(),
+        s.snareTimer > 0
       );
     }
 
-    // 2. 増えた仲間AI鬼が最も近い生存逃走者を追跡
+    // 2. 増えた仲間AI鬼が最も近い生存逃走者を追跡（非追跡時は指示ゾーンへ巡回）
     const activeSurvivors = this.survivors.filter((e) => e.ai.isActive());
     if (activeSurvivors.length === 0) return;
+
+    this.allyOrderTimer -= dt;
+    const applyOrderSteering = this.allyOrderTimer <= 0;
+    if (applyOrderSteering) {
+      this.allyOrderTimer = 2.6;
+    }
 
     for (const c of this.chasers) {
       let bestTarget = activeSurvivors[0].ai;
@@ -1111,6 +1293,14 @@ export class GameEngine {
         if (d < bestD) {
           bestD = d;
           bestTarget = e.ai;
+        }
+      }
+
+      if (applyOrderSteering && c.ai.state !== 'CHASE' && c.ai.state !== 'BREACH_HIDE') {
+        if (this.oniOrder === 'defend_station') {
+          c.ai.steerPatrolToZone(goal.x, goal.z, 12, 42);
+        } else if (this.oniOrder === 'regroup') {
+          c.ai.steerPatrolToZone(this.player.x, this.player.z, 8, 28);
         }
       }
       const prevX = c.ai.x;

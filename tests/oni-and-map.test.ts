@@ -151,4 +151,63 @@ describe('道路/建物干渉整理と鬼モード（増え鬼）ロジック', 
     expect(unlocked).toContain('full_infection');
     expect(unlocked).toContain('speed_hunter');
   });
+
+  it('駅ゴールが最寄りnavNodeから21m離れていても直進進入してESCAPEDになれる', () => {
+    const { mapData, collision, navGraph } = createOniTestWorld();
+    const goalPos = { x: 0, z: -21 };
+    const surv = new SurvivorAI(1, 20, -2, mapData, navGraph, collision, []);
+    for (let i = 0; i < 120; i++) {
+      surv.update(0.1, [{ x: -120, y: 0, z: 80 }], goalPos, 7);
+      if (surv.state === 'ESCAPED') break;
+    }
+    expect(surv.state).toBe('ESCAPED');
+  });
+
+  it('stealth逃走者は物陰でライトOFF完全隠密になり、呪縛ビームで解除・ワープ警告で警戒する', () => {
+    const { mapData, collision, navGraph } = createOniTestWorld();
+    const spots = [
+      { id: 'spot-1', x: 30, y: 60, z: 4, yaw: 0, kind: 'shelter' as const, label: 'ゴミ箱裏' },
+    ];
+    const surv = new SurvivorAI(0, 30, 0, mapData, navGraph, collision, spots);
+    // 鬼が中距離に接近すると物陰へ移動し、到達後にHIDE（完全隠密）へ移行する
+    for (let i = 0; i < 15; i++) {
+      surv.update(0.1, [{ x: 52, y: 60, z: 0 }], { x: -100, z: 0 }, 7);
+      if (surv.state === 'HIDE') break;
+    }
+    expect(surv.state).toBe('HIDE');
+    expect(surv.isHidden()).toBe(true);
+    expect(surv.flashlightOn).toBe(false);
+
+    // 呪縛ビーム命中 -> 隠密強制解除＆大幅鈍足（足止め）
+    surv.applySnare(3.5);
+    expect(surv.isHidden()).toBe(false);
+    expect(surv.snareTimer).toBeCloseTo(3.5, 2);
+    expect(surv.flashlightOn).toBe(true);
+    surv.update(0.1, [{ x: 52, y: 60, z: 0 }], { x: -100, z: 0 }, 7);
+    expect(surv.speed).toBeLessThan(2.2);
+
+    // ワープ警戒通知で感知距離が拡大し、物陰へ潜伏行動する
+    const surv2 = new SurvivorAI(1, 60, 0, mapData, navGraph, collision, [
+      { id: 'spot-2', x: 58, y: 60, z: 3, yaw: 0, kind: 'shelter', label: '物陰2' },
+    ]);
+    surv2.notifyWarpAlert(92, 0);
+    for (let i = 0; i < 15; i++) {
+      surv2.update(0.1, [{ x: 92, y: 60, z: 0 }], { x: -100, z: 0 }, 7);
+      if (surv2.state === 'HIDE') break;
+    }
+    expect(surv2.state).toBe('HIDE');
+    expect(surv2.isHidden()).toBe(true);
+  });
+
+  it('仲間ChaserAIがsteerPatrolToZoneで指定防衛ゾーン方向へ移動する', () => {
+    const { mapData, collision, navGraph } = createOniTestWorld();
+    const ally = new ChaserAI(80, 0, mapData, navGraph, collision, DIFFICULTY_CONFIG.hard);
+    const farTarget = new SurvivorAI(1, -120, -120, mapData, navGraph, collision, []).toPerceptionSnapshot();
+    const startDist = Math.hypot(ally.x, ally.z);
+    ally.steerPatrolToZone(0, 0, 5, 20);
+    for (let i = 0; i < 30; i++) {
+      ally.update(0.1, farTarget);
+    }
+    expect(Math.hypot(ally.x, ally.z)).toBeLessThan(startDist);
+  });
 });

@@ -12,7 +12,7 @@ export class SurvivorMesh {
   private activeActionName = '';
   private readonly beamMesh: THREE.Mesh;
   private readonly pulseRing: THREE.Mesh;
-  private readonly spotLight: THREE.PointLight | null = null;
+  private readonly snareRing: THREE.Mesh;
 
   constructor(variant: number, playerGltf?: GLTF | null) {
     const coatTint = COAT_TINTS[variant % COAT_TINTS.length];
@@ -24,7 +24,7 @@ export class SurvivorMesh {
       root.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
           const mesh = obj as THREE.Mesh;
-          mesh.castShadow = true;
+          mesh.castShadow = false;
           mesh.receiveShadow = true;
           if (Array.isArray(mesh.material)) {
             mesh.material = mesh.material.map((m) => this.tintMaterial(m, coatTint, hatTint));
@@ -65,7 +65,7 @@ export class SurvivorMesh {
     const coneMat = new THREE.MeshBasicMaterial({
       color: 0xffeacc,
       transparent: true,
-      opacity: 0.14,
+      opacity: 0.16,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
@@ -73,10 +73,6 @@ export class SurvivorMesh {
     this.beamMesh = new THREE.Mesh(coneGeo, coneMat);
     this.beamMesh.position.set(0.22, 0.95, 0.16);
     this.group.add(this.beamMesh);
-
-    this.spotLight = new THREE.PointLight(0xffebc8, 0, 14, 1.6);
-    this.spotLight.position.set(0, 1.4, 0.9);
-    this.group.add(this.spotLight);
 
     // 気配パルス感知時に足元へ浮かぶ赤いパルスリング
     const ringGeo = new THREE.RingGeometry(0.55, 0.85, 24);
@@ -91,15 +87,32 @@ export class SurvivorMesh {
         side: THREE.DoubleSide,
       })
     );
-    this.pulseRing.position.y = 0.16;
+    this.pulseRing.position.y = 0.18;
     this.pulseRing.visible = false;
     this.group.add(this.pulseRing);
+
+    // 鬼ビーム命中（足止め）時に足元へ光る紫呪縛リング
+    const snareGeo = new THREE.RingGeometry(0.45, 0.9, 20);
+    snareGeo.rotateX(-Math.PI / 2);
+    this.snareRing = new THREE.Mesh(
+      snareGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xd946ef,
+        transparent: true,
+        opacity: 0.88,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      })
+    );
+    this.snareRing.position.y = 0.22;
+    this.snareRing.visible = false;
+    this.group.add(this.snareRing);
   }
 
   private tintMaterial(mat: THREE.Material, coatTint: number, hatTint: number): THREE.Material {
     if (!(mat instanceof THREE.MeshStandardMaterial)) return mat;
     const cloned = mat.clone();
-    cloned.envMapIntensity = 1.35;
+    cloned.envMapIntensity = 1.5;
     if (cloned.name.includes('Parka')) {
       cloned.color.setHex(coatTint);
     } else if (cloned.name.includes('Beanie')) {
@@ -117,19 +130,20 @@ export class SurvivorMesh {
     speed: number,
     crouching: boolean,
     flashlightOn: boolean,
-    enablePointLight: boolean,
-    pulseVisible: boolean
+    pulseVisible: boolean,
+    isSnared = false
   ): void {
     this.group.position.set(x, y, z);
     this.group.rotation.y = yaw;
     this.beamMesh.visible = flashlightOn && !crouching;
-    if (this.spotLight) {
-      this.spotLight.intensity = flashlightOn && enablePointLight ? 9.5 : 0;
-    }
     this.pulseRing.visible = pulseVisible;
     if (pulseVisible) {
       const s = 0.95 + Math.sin(performance.now() * 0.008) * 0.2;
       this.pulseRing.scale.set(s, 1, s);
+    }
+    this.snareRing.visible = isSnared;
+    if (isSnared) {
+      this.snareRing.rotation.y += dt * 4.5;
     }
 
     if (this.mixer) {

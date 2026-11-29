@@ -92,7 +92,7 @@ function cloneBlenderNpc(
   const cloned = bodyObj.clone(true);
   cloned.traverse((obj) => {
     if ((obj as THREE.Mesh).isMesh) {
-      obj.castShadow = true;
+      obj.castShadow = false;
       obj.receiveShadow = true;
     }
   });

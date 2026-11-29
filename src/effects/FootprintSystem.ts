@@ -21,9 +21,10 @@ export class FootprintSystem {
   private readonly mesh: THREE.InstancedMesh;
   private readonly slots: PrintSlot[];
   private cursor = 0;
-  private leftNext = true;
+  private activeCount = 0;
   private readonly dummy = new THREE.Object3D();
   private readonly color = new THREE.Color();
+  private leftNext = true;
 
   constructor(scene: THREE.Scene) {
     const tex = createBootPrintTexture();
@@ -78,6 +79,7 @@ export class FootprintSystem {
   ): void {
     const slot = this.slots[this.cursor];
     this.cursor = (this.cursor + 1) % MAX_FOOTPRINTS;
+    if (!slot.active) this.activeCount++;
 
     const sideSign = this.leftNext ? -1 : 1;
     this.leftNext = !this.leftNext;
@@ -96,6 +98,7 @@ export class FootprintSystem {
   }
 
   public update(dt: number, highlightSurvivorPrints: boolean, pulseBoost: boolean): void {
+    if (this.activeCount === 0) return;
     let anyChanged = false;
     for (let i = 0; i < MAX_FOOTPRINTS; i++) {
       const s = this.slots[i];
@@ -104,6 +107,7 @@ export class FootprintSystem {
       s.age += dt;
       if (s.age >= LIFETIME_SEC) {
         s.active = false;
+        this.activeCount = Math.max(0, this.activeCount - 1);
         this.dummy.position.set(0, -999, 0);
         this.dummy.scale.set(0, 0, 0);
         this.dummy.updateMatrix();
@@ -140,6 +144,7 @@ export class FootprintSystem {
   }
 
   public clear(): void {
+    this.activeCount = 0;
     for (let i = 0; i < MAX_FOOTPRINTS; i++) {
       this.slots[i].active = false;
       this.dummy.position.set(0, -999, 0);

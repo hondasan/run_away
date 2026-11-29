@@ -454,7 +454,7 @@ export function buildBuildings(
       const meshObj = obj as THREE.Mesh;
       const inst = new THREE.InstancedMesh(meshObj.geometry, meshObj.material, matrices.length);
       matrices.forEach((m, i) => inst.setMatrixAt(i, m));
-      inst.castShadow = true;
+      inst.castShadow = false;
       inst.receiveShadow = true;
       scene.add(inst);
     }
