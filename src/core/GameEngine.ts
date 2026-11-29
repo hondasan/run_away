@@ -88,9 +88,9 @@ export class GameEngine {
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(window.innerWidth, window.innerHeight),
-      0.42,
+      0.3,
       0.55,
-      0.72
+      0.94
     );
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(new OutputPass());

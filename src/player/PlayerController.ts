@@ -80,7 +80,7 @@ export class PlayerController {
     this.camera.rotation.order = 'YXZ';
 
     // 懐中電灯（SpotLight + 柔らかなボリューメトリック光錐）
-    this.spotLight = new THREE.SpotLight(0xfff4de, 78, 66, Math.PI / 5.0, 0.58, 1.35);
+    this.spotLight = new THREE.SpotLight(0xfff4de, 52, 66, Math.PI / 5.0, 0.58, 1.7);
     this.spotLight.castShadow = true;
     this.spotLight.shadow.mapSize.set(1024, 1024);
     this.spotLight.shadow.camera.near = 0.4;
@@ -580,9 +580,9 @@ export class PlayerController {
       bMat.opacity = 0;
     }
 
-    let lightIntensity = this.flashlightOn && !this.hidingSpot ? 78 : 0;
+    let lightIntensity = this.flashlightOn && !this.hidingSpot ? 52 : 0;
     if (this.flashBurstTimer > 0 && !this.hidingSpot) {
-      lightIntensity = Math.max(lightIntensity, 78 + (this.flashBurstTimer / 0.42) * 202);
+      lightIntensity = Math.max(lightIntensity, 52 + (this.flashBurstTimer / 0.42) * 165);
     }
     if (lightIntensity > 0 && flickerOnNear && nearestChaserDist < 22) {
       this.flickerTimer += dt * 32;
