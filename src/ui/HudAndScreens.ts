@@ -1,9 +1,11 @@
 import {
+  ACHIEVEMENTS,
   DIFFICULTY_CONFIG,
   loadBestRecord,
   loadGameSettings,
   saveGameSettings,
   type Difficulty,
+  type GameMode,
   type GameResult,
   type GameSettings,
   type LocationContext,
@@ -13,8 +15,21 @@ import type { MapData } from '../world/MapData';
 
 export type MapViewMode = 'mini' | 'full' | 'hidden';
 
+export interface OniHudState {
+  survivorsRemaining: number;
+  allyCount: number;
+  escapedCount: number;
+  totalSurvivors: number;
+  teleportCooldown: number;
+  pulseCooldown: number;
+  pulseActiveTimer: number;
+  stunTimer: number;
+  survivorPositions: { x: number; z: number }[];
+  allyPositions: { x: number; z: number }[];
+}
+
 export interface UiHandlers {
-  onStart: (difficulty: Difficulty, area: SpawnArea, chaserCount: number) => void;
+  onStart: (mode: GameMode, difficulty: Difficulty, area: SpawnArea, count: number) => void;
   onResume: () => void;
   onRetry: () => void;
   onBackToTitle: () => void;
@@ -26,15 +41,20 @@ export interface UiHandlers {
   onTouchCrouchToggle: () => boolean;
   onTouchFlashlightToggle: () => void;
   onTouchFlashStrobe: () => void;
+  onTouchOniTeleport: () => void;
+  onTouchOniPulse: () => void;
   onTouchViewToggle: () => void;
   onTouchHideToggle: () => void;
 }
 
 export class HudAndScreens {
   private readonly root: HTMLElement;
+  private selectedMode: GameMode = 'escape';
+  private activeMode: GameMode = 'escape';
   private selectedDifficulty: Difficulty = 'normal';
   private selectedArea: SpawnArea = 'random';
   private selectedChaserCount = 1;
+  private selectedSurvivorCount = 5;
   private settings: GameSettings = loadGameSettings();
   private mapViewMode: MapViewMode = 'mini';
 
@@ -42,6 +62,7 @@ export class HudAndScreens {
   private loadingText!: HTMLElement;
   private titleScreen!: HTMLElement;
   private bestSummaryEl!: HTMLElement;
+  private achievementsStripEl!: HTMLElement;
   private settingsModalEl!: HTMLElement;
   private pauseScreen!: HTMLElement;
   private resultScreen!: HTMLElement;
@@ -52,8 +73,11 @@ export class HudAndScreens {
   private flashOverlayEl!: HTMLElement;
   private chaseStatusEl!: HTMLElement;
   private cinematicIntroEl!: HTMLElement;
+  private introTimeEl!: HTMLElement;
+  private introLineEl!: HTMLElement;
   private spawnBannerEl!: HTMLElement;
   private spawnAddrEl!: HTMLElement;
+  private spawnGoalHintEl!: HTMLElement;
   private promptEl!: HTMLElement;
   private statusEl!: HTMLElement;
   private staminaWrapEl!: HTMLElement;
@@ -74,6 +98,8 @@ export class HudAndScreens {
   private resultSubEl!: HTMLElement;
   private resultRankEl!: HTMLElement;
   private resultStatsEl!: HTMLElement;
+  private resultAchEl!: HTMLElement;
+  private resultLegendEl!: HTMLElement;
   private resultCanvas!: HTMLCanvasElement;
 
   private touchControlsEl!: HTMLElement;
@@ -85,6 +111,7 @@ export class HudAndScreens {
   private touchCrouchBtn!: HTMLElement;
   private touchLightBtn!: HTMLElement;
   private touchFlashBtn!: HTMLElement;
+  private touchTeleportBtn!: HTMLElement;
   private touchViewBtn!: HTMLElement;
   private touchHideBtn!: HTMLElement;
 
@@ -137,6 +164,12 @@ export class HudAndScreens {
             実測地図・方位コンパス・街の看板を頼りに、「青い追跡者」から逃げ切って<strong>澄川駅</strong>へ辿り着け。
           </p>
           <div id="best-summary" class="best-summary"></div>
+          <div id="achievements-strip" class="achievements-strip"></div>
+
+          <div class="mode-selector">
+            <button class="mode-btn active" data-mode="escape">逃走モード（澄川駅へ脱出）</button>
+            <button class="mode-btn oni" data-mode="oni">鬼モード（増え鬼ハンター）</button>
+          </div>
 
           <div class="area-selector">
             <button class="area-btn active" data-area="random">澄川全域（ランダム）</button>
@@ -144,9 +177,9 @@ export class HudAndScreens {
             <button class="area-btn" data-area="hiragishi">平岸通・商店街（純連・店舗街）</button>
           </div>
 
-          <div class="difficulty-grid">${diffs}</div>
+          <div id="escape-diff-grid" class="difficulty-grid">${diffs}</div>
 
-          <div class="chaser-count-row">
+          <div id="chaser-count-row" class="chaser-count-row">
             <span class="chaser-count-label">追跡者の数</span>
             <div class="chaser-count-btns">
               ${[1, 2, 3, 4, 5]
@@ -158,13 +191,34 @@ export class HudAndScreens {
             </div>
           </div>
 
-          <div class="controls-box">
+          <div id="survivor-count-row" class="chaser-count-row hidden">
+            <span class="chaser-count-label">逃走者の数（捕まえると仲間鬼に感染）</span>
+            <div class="survivor-count-btns chaser-count-btns">
+              ${[3, 4, 5, 6, 7, 8]
+                .map(
+                  (n) =>
+                    `<button class="count-btn ${n === this.selectedSurvivorCount ? 'active' : ''}" data-surv="${n}">${n}人</button>`
+                )
+                .join('')}
+            </div>
+          </div>
+
+          <div id="controls-box-escape" class="controls-box">
             <div class="ctrl-item"><kbd>WASD</kbd> 移動 / マウスで視点</div>
             <div class="ctrl-item"><kbd>Shift</kbd> ダッシュ / <kbd>Ctrl</kbd> しゃがみ</div>
             <div class="ctrl-item"><kbd>F</kbd> 懐中電灯 / <kbd>E</kbd> 隠れる</div>
             <div class="ctrl-item"><kbd>Q</kbd> 閃光目くらまし（25秒CT）</div>
             <div class="ctrl-item"><kbd>V</kbd> FPS/TPS / <kbd>M</kbd> 地図切替</div>
             <div class="ctrl-item"><kbd>iPad</kbd> 左スティック移動・右スワイプ視点</div>
+          </div>
+
+          <div id="controls-box-oni" class="controls-box hidden">
+            <div class="ctrl-item"><kbd>WASD</kbd> 追跡移動 / <kbd>Shift</kbd> 捕獲ダッシュ</div>
+            <div class="ctrl-item"><kbd>T</kbd> 逃走者の死角へ接近ワープ（18秒CT）</div>
+            <div class="ctrl-item"><kbd>Q</kbd> 気配パルス（足跡＆方向感知 / 10秒CT）</div>
+            <div class="ctrl-item"><kbd>V</kbd> FPS/TPS（鬼モデル）/ <kbd>M</kbd> 地図</div>
+            <div class="ctrl-item"><kbd>増え鬼</kbd> 捕獲した逃走者が仲間AI鬼として参戦</div>
+            <div class="ctrl-item"><kbd>勝利</kbd> 逃走者の過半数捕獲（全員捕獲でS）</div>
           </div>
 
           <button id="start-btn" class="primary-btn">澄川の深夜へ出る（スタート）</button>
@@ -216,6 +270,7 @@ export class HudAndScreens {
             <button id="touch-crouch-btn" class="touch-btn">しゃがみ</button>
             <button id="touch-light-btn" class="touch-btn active">ライト</button>
             <button id="touch-flash-btn" class="touch-btn flash-btn">閃光Q</button>
+            <button id="touch-teleport-btn" class="touch-btn oni-warp-btn hidden">接近ワープT</button>
             <button id="touch-view-btn" class="touch-btn">視点FPS</button>
             <button id="touch-hide-btn" class="touch-btn hide-btn">隠れる</button>
           </div>
@@ -223,12 +278,12 @@ export class HudAndScreens {
 
         <div id="spawn-banner" class="spawn-banner hidden">
           <div id="spawn-addr" class="spawn-addr"></div>
-          <div class="spawn-goal-hint">澄川駅を目指せ（右上の澄川マップ・上部コンパスで方角確認）</div>
+          <div id="spawn-goal-hint" class="spawn-goal-hint">澄川駅を目指せ（右上の澄川マップ・上部コンパスで方角確認）</div>
         </div>
 
         <div id="cinematic-intro" class="cinematic-intro hidden">
-          <div class="intro-time">202X年1月 午前 02:14 ― 札幌市南区 澄川</div>
-          <div class="intro-line">終電を逃した。雪の夜道で、誰かがこちらを見ている……</div>
+          <div id="intro-time" class="intro-time">202X年1月 午前 02:14 ― 札幌市南区 澄川</div>
+          <div id="intro-line" class="intro-line">終電を逃した。雪の夜道で、誰かがこちらを見ている……</div>
         </div>
 
         <div id="hud-prompt" class="hud-prompt hidden"></div>
@@ -292,16 +347,17 @@ export class HudAndScreens {
               <div id="result-rank" class="result-rank-badge">A</div>
             </div>
             <div id="result-stats" class="result-stats"></div>
+            <div id="result-achievements" class="achievements-strip" style="margin-top: 12px;"></div>
             <div class="result-actions">
-              <button id="retry-btn" class="primary-btn" style="margin-top: 0; flex: 1;">もう一度逃げる</button>
+              <button id="retry-btn" class="primary-btn" style="margin-top: 0; flex: 1;">もう一度プレイ</button>
               <button id="title-btn" class="secondary-btn">タイトルへ</button>
             </div>
           </div>
           <div style="text-align: center;">
             <canvas id="result-map-canvas" class="result-map-canvas" width="270" height="360"></canvas>
-            <div style="margin-top: 6px; font-size: 11px; color: #8ea6c5;">
+            <div id="result-legend" style="margin-top: 6px; font-size: 11px; color: #8ea6c5;">
               <span style="color: #38bdf8;">■ あなた</span> ／
-              <span style="color: #f87171;">■ 青鬼</span> ／
+              <span style="color: #f87171;">■ 鬼</span> ／
               <span style="color: #34d399;">● 澄川駅</span>
             </div>
           </div>
@@ -313,6 +369,7 @@ export class HudAndScreens {
     this.loadingText = this.root.querySelector('#loading-text')!;
     this.titleScreen = this.root.querySelector('#title-screen')!;
     this.bestSummaryEl = this.root.querySelector('#best-summary')!;
+    this.achievementsStripEl = this.root.querySelector('#achievements-strip')!;
     this.settingsModalEl = this.root.querySelector('#settings-modal')!;
     this.pauseScreen = this.root.querySelector('#pause-screen')!;
     this.resultScreen = this.root.querySelector('#result-screen')!;
@@ -323,8 +380,11 @@ export class HudAndScreens {
     this.flashOverlayEl = this.root.querySelector('#flash-overlay')!;
     this.chaseStatusEl = this.root.querySelector('#chase-status')!;
     this.cinematicIntroEl = this.root.querySelector('#cinematic-intro')!;
+    this.introTimeEl = this.root.querySelector('#intro-time')!;
+    this.introLineEl = this.root.querySelector('#intro-line')!;
     this.spawnBannerEl = this.root.querySelector('#spawn-banner')!;
     this.spawnAddrEl = this.root.querySelector('#spawn-addr')!;
+    this.spawnGoalHintEl = this.root.querySelector('#spawn-goal-hint')!;
     this.promptEl = this.root.querySelector('#hud-prompt')!;
     this.statusEl = this.root.querySelector('#hud-bottom-left')!;
     this.staminaWrapEl = this.root.querySelector('#stamina-wrap')!;
@@ -344,6 +404,8 @@ export class HudAndScreens {
     this.resultSubEl = this.root.querySelector('#result-sub')!;
     this.resultRankEl = this.root.querySelector('#result-rank')!;
     this.resultStatsEl = this.root.querySelector('#result-stats')!;
+    this.resultAchEl = this.root.querySelector('#result-achievements')!;
+    this.resultLegendEl = this.root.querySelector('#result-legend')!;
     this.resultCanvas = this.root.querySelector('#result-map-canvas')!;
 
     this.touchControlsEl = this.root.querySelector('#touch-controls')!;
@@ -355,6 +417,7 @@ export class HudAndScreens {
     this.touchCrouchBtn = this.root.querySelector('#touch-crouch-btn')!;
     this.touchLightBtn = this.root.querySelector('#touch-light-btn')!;
     this.touchFlashBtn = this.root.querySelector('#touch-flash-btn')!;
+    this.touchTeleportBtn = this.root.querySelector('#touch-teleport-btn')!;
     this.touchViewBtn = this.root.querySelector('#touch-view-btn')!;
     this.touchHideBtn = this.root.querySelector('#touch-hide-btn')!;
 
@@ -364,6 +427,31 @@ export class HudAndScreens {
     this.touchMapBtn.addEventListener('click', () => this.cycleMapMode());
 
     this.setupTouchInputs(handlers);
+
+    const diffGridEl = this.root.querySelector('#escape-diff-grid')!;
+    const chaserRowEl = this.root.querySelector('#chaser-count-row')!;
+    const survivorRowEl = this.root.querySelector('#survivor-count-row')!;
+    const ctrlEscapeEl = this.root.querySelector('#controls-box-escape')!;
+    const ctrlOniEl = this.root.querySelector('#controls-box-oni')!;
+    const startBtnEl = this.root.querySelector('#start-btn')!;
+
+    this.root.querySelectorAll('.mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = (btn as HTMLElement).dataset.mode as GameMode;
+        this.selectedMode = mode;
+        this.root.querySelectorAll('.mode-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const isOni = mode === 'oni';
+        diffGridEl.classList.toggle('hidden', isOni);
+        chaserRowEl.classList.toggle('hidden', isOni);
+        survivorRowEl.classList.toggle('hidden', !isOni);
+        ctrlEscapeEl.classList.toggle('hidden', isOni);
+        ctrlOniEl.classList.toggle('hidden', !isOni);
+        startBtnEl.textContent = isOni
+          ? '鬼として澄川の深夜へ出る（スタート）'
+          : '澄川の深夜へ出る（スタート）';
+      });
+    });
 
     this.root.querySelectorAll('.area-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -385,11 +473,21 @@ export class HudAndScreens {
       });
     });
 
-    this.root.querySelectorAll('.chaser-count-btns .count-btn').forEach((btn) => {
+    this.root.querySelectorAll('#chaser-count-row .count-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const cnt = Number((btn as HTMLElement).dataset.count || 1);
         this.selectedChaserCount = Math.max(1, Math.min(5, cnt));
         this.syncChaserCountButtons();
+      });
+    });
+
+    this.root.querySelectorAll('#survivor-count-row .count-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cnt = Number((btn as HTMLElement).dataset.surv || 5);
+        this.selectedSurvivorCount = Math.max(3, Math.min(8, cnt));
+        this.root.querySelectorAll('#survivor-count-row .count-btn').forEach((b) => {
+          b.classList.toggle('active', Number((b as HTMLElement).dataset.surv || 5) === this.selectedSurvivorCount);
+        });
       });
     });
 
@@ -454,7 +552,8 @@ export class HudAndScreens {
     });
 
     this.root.querySelector('#start-btn')!.addEventListener('click', () => {
-      handlers.onStart(this.selectedDifficulty, this.selectedArea, this.selectedChaserCount);
+      const count = this.selectedMode === 'oni' ? this.selectedSurvivorCount : this.selectedChaserCount;
+      handlers.onStart(this.selectedMode, this.selectedDifficulty, this.selectedArea, count);
     });
     this.root.querySelector('#resume-btn')!.addEventListener('click', () => handlers.onResume());
     this.root.querySelector('#pause-retry-btn')!.addEventListener('click', () => handlers.onRetry());
@@ -466,7 +565,7 @@ export class HudAndScreens {
   }
 
   private syncChaserCountButtons(): void {
-    this.root.querySelectorAll('.chaser-count-btns .count-btn').forEach((btn) => {
+    this.root.querySelectorAll('#chaser-count-row .count-btn').forEach((btn) => {
       const cnt = Number((btn as HTMLElement).dataset.count || 1);
       btn.classList.toggle('active', cnt === this.selectedChaserCount);
     });
@@ -474,7 +573,7 @@ export class HudAndScreens {
 
   private refreshBestSummary(): void {
     const rec = loadBestRecord();
-    const parts: string[] = [`累計脱出: ${rec.totalClears}回`];
+    const parts: string[] = [`逃走クリア: ${rec.totalClears}回`, `鬼勝利: ${rec.oniWins}回`];
     (['normal', 'hard', 'nightmare'] as Difficulty[]).forEach((d) => {
       const t = rec.bestTimes[d];
       if (t !== undefined) {
@@ -483,7 +582,18 @@ export class HudAndScreens {
         parts.push(`${DIFFICULTY_CONFIG[d].label}最速: ${m}:${s}`);
       }
     });
+    if (rec.oniBestTime !== undefined) {
+      const m = Math.floor(rec.oniBestTime / 60);
+      const s = (rec.oniBestTime % 60).toFixed(1).padStart(4, '0');
+      parts.push(`鬼最速: ${m}:${s}`);
+    }
     this.bestSummaryEl.textContent = parts.join(' ／ ');
+
+    const unlocked = new Set(rec.achievements);
+    this.achievementsStripEl.innerHTML = ACHIEVEMENTS.map((a) => {
+      const got = unlocked.has(a.id);
+      return `<span class="ach-badge ${got ? 'unlocked' : ''}" title="${a.desc}">${got ? '★ ' : ''}${a.title}</span>`;
+    }).join('');
   }
 
   public initMapData(mapData: MapData): void {
@@ -518,7 +628,9 @@ export class HudAndScreens {
     this.titleScreen.classList.remove('hidden');
   }
 
-  public showPlaying(startAddress: string): void {
+  public showPlaying(startAddress: string, mode: GameMode = 'escape'): void {
+    this.activeMode = mode;
+    const isOni = mode === 'oni';
     this.isPlayingActive = true;
     this.loadingScreen.classList.add('hidden');
     this.titleScreen.classList.add('hidden');
@@ -529,6 +641,19 @@ export class HudAndScreens {
     this.mapViewMode = 'mini';
     this.syncMapVisibility();
     this.syncTouchUiVisibility();
+
+    this.touchHideBtn.classList.toggle('hidden', isOni);
+    this.touchCrouchBtn.classList.toggle('hidden', isOni);
+    this.touchLightBtn.classList.toggle('hidden', isOni);
+    this.touchTeleportBtn.classList.toggle('hidden', !isOni);
+
+    this.introTimeEl.textContent = '202X年1月 午前 02:14 ― 札幌市南区 澄川';
+    this.introLineEl.textContent = isOni
+      ? '終電へ急ぐ逃走者たちを、雪の闇からすべて狩り尽くせ……'
+      : '終電を逃した。雪の夜道で、誰かがこちらを見ている……';
+    this.spawnGoalHintEl.textContent = isOni
+      ? '逃走者が澄川駅へ入る前に捕獲せよ（[T] 接近ワープ / [Q] 気配パルス）'
+      : '澄川駅を目指せ（右上の澄川マップ・上部コンパスで方角確認）';
 
     this.cinematicIntroEl.classList.remove('hidden');
     this.cinematicIntroEl.style.opacity = '1';
@@ -671,7 +796,17 @@ export class HudAndScreens {
       'touchstart',
       (e) => {
         e.preventDefault();
-        handlers.onTouchFlashStrobe();
+        if (this.activeMode === 'oni') handlers.onTouchOniPulse();
+        else handlers.onTouchFlashStrobe();
+      },
+      { passive: false }
+    );
+
+    this.touchTeleportBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        handlers.onTouchOniTeleport();
       },
       { passive: false }
     );
@@ -777,7 +912,8 @@ export class HudAndScreens {
     flashCooldown = 0,
     adrenalineActive = false,
     anyChaserSeeing = false,
-    anyChaserStunned = false
+    anyChaserStunned = false,
+    oniState?: OniHudState
   ): void {
     if (this.flashOverlayAlpha > 0) {
       this.flashOverlayAlpha = Math.max(0, this.flashOverlayAlpha - dt * 2.4);
@@ -814,6 +950,14 @@ export class HudAndScreens {
     if (this.chaseToastTimer > 0 && this.chaseToastText) {
       statusMsg = this.chaseToastText;
       statusTone = this.chaseToastTone;
+    } else if (oniState) {
+      if (oniState.stunTimer > 0) {
+        statusMsg = '逃走者の閃光を浴びた！少しひるんでいる…';
+        statusTone = 'flash';
+      } else if (oniState.pulseActiveTimer > 0) {
+        statusMsg = `気配パルス発動中（残り${Math.ceil(oniState.pulseActiveTimer)}s）：光る足跡と波紋を追え！`;
+        statusTone = 'danger';
+      }
     } else if (anyChaserStunned) {
       statusMsg = '鬼が閃光でひるんでいる！今のうちに距離を取れ';
       statusTone = 'flash';
@@ -839,18 +983,20 @@ export class HudAndScreens {
     // 1. 左上・現在地パネル更新
     this.locAddrEl.textContent = `札幌市${location.address}`;
     this.locSubEl.textContent = `${location.nearestRoad} ／ 最寄: ${location.nearestLandmark}`;
-    this.locGoalEl.textContent = `目標：澄川駅（${location.stationDirectionLabel}へ 約 ${location.stationDist}m）`;
+    this.locGoalEl.textContent = oniState
+      ? `狩り：残り ${oniState.survivorsRemaining}人 ／ 仲間鬼 ${oniState.allyCount}体 ／ 駅脱出 ${oniState.escapedCount}人`
+      : `目標：澄川駅（${location.stationDirectionLabel}へ 約 ${location.stationDist}m）`;
 
     // 2. 上部中央・方位コンパス更新
-    this.updateCompass(playerX, playerZ, playerYaw);
+    this.updateCompass(playerX, playerZ, playerYaw, oniState);
 
     // 3. 右上ミニマップ／全体マップ更新
     if (this.mapDataRef && this.baseMapCanvas) {
       if (this.mapViewMode === 'mini') {
-        this.drawMiniMap(playerX, playerZ, playerYaw);
+        this.drawMiniMap(playerX, playerZ, playerYaw, oniState);
         this.minimapCaptionEl.textContent = `${location.address} [M] 拡大`;
       } else if (this.mapViewMode === 'full') {
-        this.drawFullMap(playerX, playerZ, playerYaw);
+        this.drawFullMap(playerX, playerZ, playerYaw, oniState);
       }
     }
 
@@ -858,10 +1004,10 @@ export class HudAndScreens {
     this.staminaWrapEl.style.opacity = stamina < 99 ? '1' : '0';
 
     this.hideFrameEl.classList.toggle('hidden', !hidingLabel);
-    if (hidingLabel) {
+    if (!oniState && hidingLabel) {
       this.promptEl.textContent = `[E] ${hidingLabel} から出る`;
       this.promptEl.classList.remove('hidden');
-    } else if (nearbyHideLabel) {
+    } else if (!oniState && nearbyHideLabel) {
       this.promptEl.textContent = `[E] ${nearbyHideLabel} に隠れる`;
       this.promptEl.classList.remove('hidden');
     } else {
@@ -869,6 +1015,40 @@ export class HudAndScreens {
     }
 
     const mapLabel = this.mapViewMode === 'mini' ? 'ミニ' : this.mapViewMode === 'full' ? '全体' : 'OFF';
+    if (oniState) {
+      const warpTxt = oniState.teleportCooldown > 0.2 ? `${Math.ceil(oniState.teleportCooldown)}s` : '準備完了';
+      const pulseTxt =
+        oniState.pulseActiveTimer > 0.2
+          ? `発動中`
+          : oniState.pulseCooldown > 0.2
+            ? `${Math.ceil(oniState.pulseCooldown)}s`
+            : '準備完了';
+      this.statusEl.innerHTML = [
+        `<span class="hud-pill">[V] ${viewMode.toUpperCase()}</span>`,
+        `<span class="hud-pill ${oniState.teleportCooldown <= 0.2 ? 'ready' : ''}">[T] 接近ワープ: ${warpTxt}</span>`,
+        `<span class="hud-pill ${oniState.pulseCooldown <= 0.2 ? 'ready' : ''}">[Q] 気配パルス: ${pulseTxt}</span>`,
+        `<span class="hud-pill">[M] 地図: ${mapLabel}</span>`,
+      ].join('');
+
+      if (this.touchModeEnabled) {
+        this.touchViewBtn.textContent = `視点${viewMode.toUpperCase()}`;
+        const pulseReady = oniState.pulseCooldown <= 0.2;
+        this.touchFlashBtn.classList.toggle('ready', pulseReady);
+        this.touchFlashBtn.classList.toggle('cooldown', !pulseReady);
+        this.touchFlashBtn.textContent =
+          oniState.pulseCooldown > 0.2 ? `気配 ${Math.ceil(oniState.pulseCooldown)}s` : '気配Q';
+        const warpReady = oniState.teleportCooldown <= 0.2;
+        this.touchTeleportBtn.classList.toggle('cooldown', !warpReady);
+        this.touchTeleportBtn.textContent =
+          oniState.teleportCooldown > 0.2 ? `ワープ ${Math.ceil(oniState.teleportCooldown)}s` : '接近ワープT';
+      }
+      this.vignetteEl.style.boxShadow =
+        oniState.stunTimer > 0
+          ? 'inset 0 0 130px rgba(255, 240, 190, 0.52)'
+          : 'inset 0 0 110px rgba(45, 20, 95, 0.34)';
+      return;
+    }
+
     const flashLabel = flashCooldown > 0.2 ? `${Math.ceil(flashCooldown)}s` : '準備完了';
     const pills = [
       `<span class="hud-pill">[V] ${viewMode.toUpperCase()}</span>`,
@@ -901,7 +1081,7 @@ export class HudAndScreens {
     this.vignetteEl.style.boxShadow = `inset 0 0 130px rgba(175, 10, 22, ${danger.toFixed(3)})`;
   }
 
-  private updateCompass(playerX: number, playerZ: number, playerYaw: number): void {
+  private updateCompass(playerX: number, playerZ: number, playerYaw: number, oniState?: OniHudState): void {
     const heading = -playerYaw; // 0 = 北 (-Z), +PI/2 = 東 (+X)
     const fovHalf = (Math.PI * 105) / 180; // 表示幅 ±105°
     const items: string[] = [];
@@ -921,6 +1101,7 @@ export class HudAndScreens {
       const rel = normAngle(angle - heading);
       if (Math.abs(rel) <= fovHalf) {
         const pct = 50 + (rel / fovHalf) * 50;
+        if (pct < 7.5 || pct > 92.5) continue;
         const isMain = label.length >= 3;
         items.push(
           `<span class="compass-mark ${isMain ? 'main' : ''}" style="left:${pct.toFixed(1)}%">${label}</span>`
@@ -936,6 +1117,15 @@ export class HudAndScreens {
       items.push(
         `<span class="compass-station" style="left:${clampedPct.toFixed(1)}%">[N]澄川駅</span>`
       );
+    }
+
+    if (oniState && oniState.pulseActiveTimer > 0) {
+      for (const sp of oniState.survivorPositions) {
+        const bearing = Math.atan2(sp.x - playerX, -(sp.z - playerZ));
+        const rel = normAngle(bearing - heading);
+        const clamped = Math.max(8, Math.min(92, 50 + (rel / fovHalf) * 50));
+        items.push(`<span class="compass-ping" style="left:${clamped.toFixed(1)}%"></span>`);
+      }
     }
 
     this.compassTrackEl.innerHTML = items.join('');
@@ -1113,7 +1303,7 @@ export class HudAndScreens {
     this.baseMapCanvas = c;
   }
 
-  private drawMiniMap(playerX: number, playerZ: number, playerYaw: number): void {
+  private drawMiniMap(playerX: number, playerZ: number, playerYaw: number, oniState?: OniHudState): void {
     if (!this.baseMapCanvas || !this.mapDataRef) return;
     const ctx = this.minimapCanvas.getContext('2d')!;
     const W = this.minimapCanvas.width;
@@ -1153,11 +1343,39 @@ export class HudAndScreens {
     ctx.stroke();
     ctx.restore();
 
+    if (oniState) {
+      const worldToMini = (wx: number, wz: number): [number, number] => [
+        W * 0.5 + ((wx - playerX) * baseScale * W) / (cropHalf * 2),
+        H * 0.5 + ((wz - playerZ) * baseScale * H) / (cropHalf * 2),
+      ];
+      ctx.fillStyle = '#f87171';
+      for (const a of oniState.allyPositions) {
+        const [ax, ay] = worldToMini(a.x, a.z);
+        ctx.beginPath();
+        ctx.arc(ax, ay, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (oniState.pulseActiveTimer > 0) {
+        for (const s of oniState.survivorPositions) {
+          const [sx, sy] = worldToMini(s.x, s.z);
+          ctx.fillStyle = '#fbbf24';
+          ctx.beginPath();
+          ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(248, 113, 113, 0.9)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 9 + ((performance.now() * 0.02) % 8), 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+    }
+
     // プレイヤー視界扇形 & 現在地ドット
     this.drawPlayerMarker(ctx, W * 0.5, H * 0.5, playerYaw);
   }
 
-  private drawFullMap(playerX: number, playerZ: number, playerYaw: number): void {
+  private drawFullMap(playerX: number, playerZ: number, playerYaw: number, oniState?: OniHudState): void {
     if (!this.baseMapCanvas || !this.mapDataRef) return;
     const ctx = this.fullmapCanvas.getContext('2d')!;
     const W = this.fullmapCanvas.width;
@@ -1165,6 +1383,28 @@ export class HudAndScreens {
     const { minX, maxX, minZ, maxZ } = this.mapDataRef.bounds;
 
     ctx.drawImage(this.baseMapCanvas, 0, 0, W, H);
+    if (oniState) {
+      const toFull = (wx: number, wz: number): [number, number] => [
+        ((wx - minX) / (maxX - minX)) * W,
+        ((wz - minZ) / (maxZ - minZ)) * H,
+      ];
+      ctx.fillStyle = '#f87171';
+      for (const a of oniState.allyPositions) {
+        const [ax, ay] = toFull(a.x, a.z);
+        ctx.beginPath();
+        ctx.arc(ax, ay, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (oniState.pulseActiveTimer > 0) {
+        for (const s of oniState.survivorPositions) {
+          const [sx, sy] = toFull(s.x, s.z);
+          ctx.fillStyle = '#fbbf24';
+          ctx.beginPath();
+          ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
     const px = ((playerX - minX) / (maxX - minX)) * W;
     const py = ((playerZ - minZ) / (maxZ - minZ)) * H;
     this.drawPlayerMarker(ctx, px, py, playerYaw);
@@ -1200,29 +1440,67 @@ export class HudAndScreens {
     this.pauseScreen.classList.add('hidden');
     this.resultScreen.classList.remove('hidden');
 
+    const mins = Math.floor(result.elapsedSec / 60);
+    const secs = (result.elapsedSec % 60).toFixed(1).padStart(4, '0');
+    const newBadge = result.isNewBest ? `<span class="new-best-pill">NEW RECORD!</span>` : '';
+    const isVictory = result.outcome === 'escaped' || result.outcome === 'oni_win';
+
     if (result.outcome === 'escaped') {
       this.resultTitleEl.textContent = '澄川駅 到達 ― ESCAPED!';
       this.resultTitleEl.className = 'result-title escaped';
       this.resultSubEl.textContent = 'あなたは真冬の澄川を駆け抜け、地下鉄澄川駅へ逃げ切りました。';
-    } else {
+    } else if (result.outcome === 'caught') {
       this.resultTitleEl.textContent = '捕獲 ― GAME OVER';
       this.resultTitleEl.className = 'result-title caught';
       this.resultSubEl.textContent = '澄川の雪闇の中で「それ」に追いつかれてしまった……。';
+    } else if (result.outcome === 'oni_win') {
+      this.resultTitleEl.textContent = '狩猟完了 ― HUNT VICTORY!';
+      this.resultTitleEl.className = 'result-title escaped';
+      this.resultSubEl.textContent = '仲間を増やしながら澄川の夜を支配し、逃走者たちを追い詰めました。';
+    } else {
+      this.resultTitleEl.textContent = '逃走許す ― HUNT FAILED';
+      this.resultTitleEl.className = 'result-title caught';
+      this.resultSubEl.textContent = '多くの逃走者に地下鉄澄川駅へ逃げ込まれてしまった……。';
     }
 
-    const mins = Math.floor(result.elapsedSec / 60);
-    const secs = (result.elapsedSec % 60).toFixed(1).padStart(4, '0');
-    const newBadge = result.isNewBest ? `<span class="new-best-pill">NEW RECORD!</span>` : '';
+    this.resultRankEl.textContent = isVictory ? result.rank : 'F';
+    this.resultRankEl.className = `result-rank-badge ${isVictory ? `rank-${result.rank}` : ''}`;
 
-    this.resultRankEl.textContent = result.outcome === 'escaped' ? result.rank : 'F';
-    this.resultRankEl.className = `result-rank-badge ${result.outcome === 'escaped' ? `rank-${result.rank}` : ''}`;
+    if (result.mode === 'oni') {
+      this.resultStatsEl.innerHTML = `
+        <div>モード：<strong>鬼モード（増え鬼ハンター）</strong> ／ 対象：<strong>${result.survivorCount ?? 5}人</strong></div>
+        <div>捕獲（感染）：<strong>${result.infectedCount ?? 0}人</strong> ／ 駅脱出許す：<strong>${result.escapedCount ?? 0}人</strong></div>
+        <div>タイム：<strong>${mins}:${secs}</strong>${newBadge} ／ 移動距離：<strong>${Math.round(result.distanceMeters)}m</strong></div>
+        <div>スタート地点：<strong>札幌市${result.startAddress}</strong></div>
+      `;
+      this.resultLegendEl.innerHTML = `
+        <span style="color: #38bdf8;">■ あなた(鬼)</span> ／
+        <span style="color: #f87171;">■ 仲間鬼</span> ／
+        <span style="color: #fbbf24;">■ 逃走者</span> ／
+        <span style="color: #34d399;">● 澄川駅</span>
+      `;
+    } else {
+      this.resultStatsEl.innerHTML = `
+        <div>難易度：<strong>${DIFFICULTY_CONFIG[result.difficulty].label}</strong> ／ 追跡者：<strong>${result.chaserCount}体</strong></div>
+        <div>タイム：<strong>${mins}:${secs}</strong>${newBadge} ／ 移動距離：<strong>${Math.round(result.distanceMeters)}m</strong></div>
+        <div>スタート地点：<strong>札幌市${result.startAddress}</strong></div>
+        <div>遭遇：<strong>${result.encounters}回</strong> ／ 見失わせ：<strong>${result.sightBreaks}回</strong> ／ 閃光ヒット：<strong>${result.flashHits}回</strong> ／ 隠れた回数：<strong>${result.hides}回</strong></div>
+      `;
+      this.resultLegendEl.innerHTML = `
+        <span style="color: #38bdf8;">■ あなた</span> ／
+        <span style="color: #f87171;">■ 鬼</span> ／
+        <span style="color: #34d399;">● 澄川駅</span>
+      `;
+    }
 
-    this.resultStatsEl.innerHTML = `
-      <div>難易度：<strong>${DIFFICULTY_CONFIG[result.difficulty].label}</strong> ／ 追跡者：<strong>${result.chaserCount}体</strong></div>
-      <div>タイム：<strong>${mins}:${secs}</strong>${newBadge} ／ 移動距離：<strong>${Math.round(result.distanceMeters)}m</strong></div>
-      <div>スタート地点：<strong>札幌市${result.startAddress}</strong></div>
-      <div>遭遇：<strong>${result.encounters}回</strong> ／ 見失わせ：<strong>${result.sightBreaks}回</strong> ／ 閃光ヒット：<strong>${result.flashHits}回</strong> ／ 隠れた回数：<strong>${result.hides}回</strong></div>
-    `;
+    const newly = new Set(result.newlyUnlocked ?? []);
+    if (newly.size > 0) {
+      this.resultAchEl.innerHTML = ACHIEVEMENTS.filter((a) => newly.has(a.id))
+        .map((a) => `<span class="ach-badge unlocked">🏆 新規実績解除：${a.title}</span>`)
+        .join('');
+    } else {
+      this.resultAchEl.innerHTML = '';
+    }
 
     this.drawResultTrailMap(result, mapData);
   }
@@ -1272,6 +1550,23 @@ export class HudAndScreens {
     ctx.font = 'bold 12px sans-serif';
     ctx.fillText('澄川5条エリア', s5x - 36, s5y);
 
+    // 逃走者AIの軌跡（鬼モード）
+    if (result.survivorTrails) {
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
+      ctx.lineWidth = 1.5;
+      for (const trail of result.survivorTrails) {
+        if (trail.length < 2) continue;
+        ctx.beginPath();
+        trail.forEach((pt, idx) => {
+          const [px, py] = toPx(pt.x, pt.z);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+      }
+    }
+
+    // 鬼／仲間鬼の軌跡
     ctx.strokeStyle = 'rgba(248, 113, 113, 0.72)';
     ctx.lineWidth = 1.6;
     for (const trail of result.chaserTrails) {
@@ -1285,6 +1580,7 @@ export class HudAndScreens {
       ctx.stroke();
     }
 
+    // プレイヤー軌跡
     if (result.playerTrail.length >= 2) {
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2.4;
@@ -1301,6 +1597,14 @@ export class HudAndScreens {
       ctx.beginPath();
       ctx.arc(sx, sy, 4, 0, Math.PI * 2);
       ctx.fill();
+    }
+
+    // 捕獲(×) / 脱出(★) イベントマーカー
+    for (const ev of result.eventMarkers ?? []) {
+      const [ex, ey] = toPx(ev.x, ev.z);
+      ctx.font = 'bold 12px sans-serif';
+      ctx.fillStyle = ev.kind === 'infect' ? '#f87171' : '#fde047';
+      ctx.fillText(ev.kind === 'infect' ? '✕' : '★', ex - 5, ey + 4);
     }
 
     const goal = mapData.getGoalPosition();

@@ -503,6 +503,71 @@ export class SoundEngine {
     });
   }
 
+  public playOniTeleport(): void {
+    if (!this.ctx || !this.noiseBuffer) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(145, now);
+    osc.frequency.exponentialRampToValueAtTime(42, now + 0.34);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.18, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    osc.connect(g);
+    g.connect(this.out);
+    osc.start(now);
+    osc.stop(now + 0.4);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(950, now);
+    bp.frequency.exponentialRampToValueAtTime(280, now + 0.35);
+    const ng = this.ctx.createGain();
+    ng.gain.setValueAtTime(0.16, now);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+    src.connect(bp);
+    bp.connect(ng);
+    ng.connect(this.out);
+    src.start(now, 0, 0.4);
+  }
+
+  public playOniPulse(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(220, now);
+    osc.frequency.exponentialRampToValueAtTime(88, now + 0.55);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.18, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+    osc.connect(g);
+    g.connect(this.out);
+    osc.start(now);
+    osc.stop(now + 0.62);
+  }
+
+  public playInfectionConvert(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    [138.59, 146.83, 277.18].forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = idx === 2 ? 'sine' : 'sawtooth';
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.linearRampToValueAtTime(freq * 1.18, now + 0.45);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.12, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.52);
+      osc.connect(g);
+      g.connect(this.out);
+      osc.start(now);
+      osc.stop(now + 0.55);
+    });
+  }
+
   private triggerHeartbeat(volume: number): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;

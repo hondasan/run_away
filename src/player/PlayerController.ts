@@ -6,17 +6,21 @@ import type { HidingSpotData } from '../types/map';
 import type { MapData } from '../world/MapData';
 
 export type ViewMode = 'fps' | 'tps';
+export type PlayerRole = 'survivor' | 'oni';
 
 export interface PlayerCallbacks {
   onFootstep?: (isSprinting: boolean, isCrouching: boolean) => void;
   onFlashlightToggle?: (on: boolean) => void;
   onFlashStrobe?: () => void;
+  onOniTeleport?: () => void;
+  onOniPulse?: () => void;
   onEnterHide?: (spot: HidingSpotData) => void;
   onExitHide?: () => void;
   onViewModeChange?: (mode: ViewMode) => void;
 }
 
 export class PlayerController {
+  public role: PlayerRole = 'survivor';
   public x = 0;
   public y = 0;
   public z = 0;
@@ -33,6 +37,7 @@ export class PlayerController {
   public adrenalineTimer = 0;
   public flashCooldown = 0;
   public readonly flashMaxCooldown = 25;
+  public oniStunTimer = 0;
 
   private readonly camera: THREE.PerspectiveCamera;
   private readonly mapData: MapData;
@@ -42,6 +47,7 @@ export class PlayerController {
 
   private readonly keys = new Set<string>();
   private readonly playerGroup: THREE.Group;
+  private readonly oniGroup: THREE.Group;
   private leftArm?: THREE.Group;
   private rightArm?: THREE.Group;
   private leftLeg?: THREE.Group;
@@ -49,10 +55,16 @@ export class PlayerController {
   private mixer: THREE.AnimationMixer | null = null;
   private readonly actions = new Map<string, THREE.AnimationAction>();
   private activeActionName = '';
+  private oniMixer: THREE.AnimationMixer | null = null;
+  private readonly oniActions = new Map<string, THREE.AnimationAction>();
+  private oniActiveActionName = '';
+  private oniModelLoaded = false;
   private readonly spotLight: THREE.SpotLight;
   private readonly spotTarget: THREE.Object3D;
   private readonly beamCone: THREE.Mesh;
   private readonly breathPuff: THREE.Mesh;
+  private readonly tpsRimLight: THREE.PointLight;
+  private readonly oniVisionLight: THREE.PointLight;
 
   private pointerLocked = false;
   private exhausted = false;
@@ -140,16 +152,11 @@ export class PlayerController {
     this.beamCone = new THREE.Mesh(coneGeo, coneMat);
     scene.add(this.beamCone);
 
-    // 寒い真冬の白い息（TPS 時のみ口元からふわっと出るソフト表現。FPS 視点中央を塞がない）
-    const breathGeo = new THREE.SphereGeometry(0.11, 12, 8);
-    const breathMat = new THREE.MeshBasicMaterial({
-      color: 0xdce8f8,
-      transparent: true,
-      opacity: 0.0,
-      depthWrite: false,
-    });
+    // 寒い真冬の白い息は GameEngine 側のソフト霧パーティクル (BreathSystem) に統合し、ここは非表示にする
+    const breathGeo = new THREE.BufferGeometry();
+    const breathMat = new THREE.MeshBasicMaterial({ visible: false });
     this.breathPuff = new THREE.Mesh(breathGeo, breathMat);
-    scene.add(this.breathPuff);
+    this.breathPuff.visible = false;
 
     // TPS プレイヤーモデル（Blender リグ付き GLB 優先 + 手続き型フォールバック）
     this.playerGroup = new THREE.Group();
@@ -270,6 +277,81 @@ export class PlayerController {
 
     this.playerGroup.visible = false;
     scene.add(this.playerGroup);
+
+    this.oniGroup = new THREE.Group();
+    this.oniGroup.visible = false;
+    scene.add(this.oniGroup);
+
+    // TPS 時に人物・鬼の輪郭が暗い雪道で潰れないよう背面から照らす月光リムライト
+    this.tpsRimLight = new THREE.PointLight(0xa2c4ff, 0, 4.2, 1.5);
+    scene.add(this.tpsRimLight);
+
+    // 鬼モード専用：夜目が効くわずかな寒色夜間視界ライト
+    this.oniVisionLight = new THREE.PointLight(0x7ca2e6, 0, 26, 1.45);
+    scene.add(this.oniVisionLight);
+  }
+
+  public setRole(role: PlayerRole, chaserGltf?: GLTF | null): void {
+    this.role = role;
+    this.oniStunTimer = 0;
+    if (role === 'oni' && !this.oniModelLoaded) {
+      this.oniModelLoaded = true;
+      if (chaserGltf) {
+        const root = SkeletonUtils.clone(chaserGltf.scene);
+        root.rotation.y = Math.PI; // Blender +Y -> Three -Z のため -Z（player前進方向）へ合わせる
+        root.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) {
+            const m = obj as THREE.Mesh;
+            m.castShadow = true;
+            m.receiveShadow = true;
+            const mats = Array.isArray(m.material) ? m.material : [m.material];
+            for (const mat of mats) {
+              if (mat instanceof THREE.MeshStandardMaterial) {
+                mat.envMapIntensity = 1.65;
+              }
+            }
+          }
+        });
+        this.oniGroup.add(root);
+        this.oniMixer = new THREE.AnimationMixer(root);
+        for (const clip of chaserGltf.animations) {
+          this.oniActions.set(clip.name, this.oniMixer.clipAction(clip));
+        }
+        const initial = this.oniActions.get('Walk') ?? this.oniActions.values().next().value;
+        if (initial) {
+          initial.play();
+          this.oniActiveActionName = initial.getClip().name;
+        }
+      } else {
+        const body = new THREE.Mesh(
+          new THREE.CapsuleGeometry(0.32, 1.15, 6, 10),
+          new THREE.MeshStandardMaterial({ color: 0x262b4a, roughness: 0.6 })
+        );
+        body.position.y = 1.05;
+        const head = new THREE.Mesh(
+          new THREE.SphereGeometry(0.42, 16, 12),
+          new THREE.MeshStandardMaterial({ color: 0x5c64a8, roughness: 0.35 })
+        );
+        head.position.y = 2.25;
+        this.oniGroup.add(body, head);
+      }
+    }
+  }
+
+  public teleportTo(x: number, z: number, facingYaw?: number): void {
+    this.x = x;
+    this.z = z;
+    this.y = this.mapData.getElevation(x, z);
+    if (facingYaw !== undefined) this.yaw = facingYaw;
+    this.pitch = 0;
+    this.hidingSpot = null;
+    this.triggerCameraShake(0.032, 0.2);
+    this.syncVisuals(999, false, 0.016);
+  }
+
+  public applyStun(durationSec: number): void {
+    this.oniStunTimer = Math.max(this.oniStunTimer, durationSec);
+    this.triggerCameraShake(0.04, 0.25);
   }
 
   public spawn(x: number, z: number, facingYaw: number): void {
@@ -289,6 +371,7 @@ export class PlayerController {
     this.adrenalineTimer = 0;
     this.flashCooldown = 0;
     this.flashBurstTimer = 0;
+    this.oniStunTimer = 0;
     this.virtualMoveX = 0;
     this.virtualMoveY = 0;
     this.touchSprintActive = false;
@@ -317,6 +400,7 @@ export class PlayerController {
   }
 
   public toggleFlashlight(): void {
+    if (this.role === 'oni') return;
     if (!this.hidingSpot) {
       this.flashlightOn = !this.flashlightOn;
       this.callbacks.onFlashlightToggle?.(this.flashlightOn);
@@ -388,7 +472,13 @@ export class PlayerController {
     } else if (code === 'KeyE') {
       this.toggleHide();
     } else if (code === 'KeyQ') {
-      this.triggerFlashStrobe();
+      if (this.role === 'oni') {
+        this.callbacks.onOniPulse?.();
+      } else {
+        this.triggerFlashStrobe();
+      }
+    } else if (code === 'KeyT' && this.role === 'oni') {
+      this.callbacks.onOniTeleport?.();
     }
   }
 
@@ -424,6 +514,7 @@ export class PlayerController {
   }
 
   public toggleHide(): void {
+    if (this.role === 'oni') return;
     if (this.hidingSpot) {
       const spot = this.hidingSpot;
       this.hidingSpot = null;
@@ -454,6 +545,7 @@ export class PlayerController {
     if (this.adrenalineTimer > 0) this.adrenalineTimer = Math.max(0, this.adrenalineTimer - dt);
     if (this.flashCooldown > 0) this.flashCooldown = Math.max(0, this.flashCooldown - dt);
     if (this.flashBurstTimer > 0) this.flashBurstTimer = Math.max(0, this.flashBurstTimer - dt);
+    if (this.oniStunTimer > 0) this.oniStunTimer = Math.max(0, this.oniStunTimer - dt);
     if (this.shakeTimer > 0) {
       this.shakeTimer = Math.max(0, this.shakeTimer - dt);
       if (this.shakeTimer === 0) this.shakeIntensity = 0;
@@ -469,10 +561,11 @@ export class PlayerController {
     }
 
     const crouchPressed =
-      this.keys.has('ControlLeft') ||
-      this.keys.has('ControlRight') ||
-      this.keys.has('KeyC') ||
-      this.touchCrouchActive;
+      this.role === 'survivor' &&
+      (this.keys.has('ControlLeft') ||
+        this.keys.has('ControlRight') ||
+        this.keys.has('KeyC') ||
+        this.touchCrouchActive);
     this.isCrouching = crouchPressed;
 
     let moveForward = this.virtualMoveY;
@@ -495,7 +588,8 @@ export class PlayerController {
     if (wantSprint && !this.exhausted && this.stamina > 0) {
       this.isSprinting = true;
       if (this.adrenalineTimer <= 0) {
-        this.stamina = Math.max(0, this.stamina - 16 * dt);
+        const drain = this.role === 'oni' ? 10 : 16;
+        this.stamina = Math.max(0, this.stamina - drain * dt);
         if (this.stamina <= 0.1) {
           this.exhausted = true;
           this.isSprinting = false;
@@ -503,7 +597,8 @@ export class PlayerController {
       }
     } else {
       this.isSprinting = false;
-      this.stamina = Math.min(100, this.stamina + (this.exhausted ? 20 : 24) * dt);
+      const regen = this.role === 'oni' ? 28 : this.exhausted ? 20 : 24;
+      this.stamina = Math.min(100, this.stamina + regen * dt);
       if (this.exhausted && this.stamina >= 18) {
         this.exhausted = false;
       }
@@ -521,9 +616,15 @@ export class PlayerController {
       dx /= len;
       dz /= len;
 
-      let baseSpeed = (this.isCrouching ? 2.3 : this.isSprinting ? 7.6 : 4.4) * inputMag;
+      let baseSpeed =
+        this.role === 'oni'
+          ? (this.isSprinting ? 8.15 : 4.85) * inputMag
+          : (this.isCrouching ? 2.3 : this.isSprinting ? 7.6 : 4.4) * inputMag;
       if (this.adrenalineTimer > 0 && !this.isCrouching) {
         baseSpeed *= 1.07;
+      }
+      if (this.oniStunTimer > 0) {
+        baseSpeed *= 0.18;
       }
 
       const normal = this.mapData.getSlopeNormal(this.x, this.z);
@@ -565,13 +666,18 @@ export class PlayerController {
 
     if (this.hidingSpot) {
       this.playerGroup.visible = false;
+      this.oniGroup.visible = false;
+      this.tpsRimLight.intensity = 0;
+      this.oniVisionLight.intensity = 0;
       this.camera.position.set(this.hidingSpot.x, this.hidingSpot.y + 1.15, this.hidingSpot.z);
       this.camera.rotation.set(this.pitch, this.yaw, 0);
       this.camera.fov = 68;
       this.camera.updateProjectionMatrix();
     } else if (this.viewMode === 'fps') {
       this.playerGroup.visible = false;
-      const eyeH = this.isCrouching ? 1.02 : 1.65;
+      this.oniGroup.visible = false;
+      this.tpsRimLight.intensity = 0;
+      const eyeH = this.role === 'oni' ? 2.18 : this.isCrouching ? 1.02 : 1.65;
       const bobAmp = this.cameraShakeEnabled ? (this.isSprinting ? 0.026 : 0.015) : 0;
       const bobY = this.speed > 0.5 ? Math.sin(this.bobPhase * 2) * bobAmp : 0;
       const shakeDecay =
@@ -588,49 +694,84 @@ export class PlayerController {
         this.camera.updateProjectionMatrix();
       }
     } else {
-      this.playerGroup.visible = true;
-      this.playerGroup.position.set(this.x, this.y, this.z);
-      this.playerGroup.rotation.y = this.yaw;
+      const isOni = this.role === 'oni';
+      this.playerGroup.visible = !isOni;
+      this.oniGroup.visible = isOni;
+      this.tpsRimLight.intensity = 2.6;
+      this.tpsRimLight.position.set(
+        this.x - forwardX * 0.95,
+        this.y + (isOni ? 2.45 : 1.85),
+        this.z - forwardZ * 0.95
+      );
 
-      if (this.mixer) {
-        this.playerGroup.scale.y = 1.0;
-        const nextClip = this.isCrouching
-          ? 'Crouch'
-          : this.speed > 0.35
-            ? this.isSprinting
-              ? 'Sprint'
-              : 'Walk'
-            : 'Idle';
-        const nextAction = this.actions.get(nextClip);
-        if (nextAction && this.activeActionName !== nextClip) {
-          const prevAction = this.actions.get(this.activeActionName);
-          nextAction.reset().fadeIn(0.15).play();
-          if (prevAction) prevAction.fadeOut(0.15);
-          this.activeActionName = nextClip;
-        }
-        if (nextAction) {
-          if (nextClip === 'Crouch') {
-            nextAction.timeScale = this.speed > 0.2 ? 1.0 : 0.08;
-          } else if (nextClip === 'Walk') {
-            nextAction.timeScale = Math.max(0.75, this.speed / 4.2);
-          } else if (nextClip === 'Sprint') {
-            nextAction.timeScale = Math.max(0.9, this.speed / 6.8);
-          } else {
-            nextAction.timeScale = 1.0;
+      if (isOni) {
+        this.oniGroup.position.set(this.x, this.y, this.z);
+        this.oniGroup.rotation.y = this.yaw;
+        if (this.oniMixer) {
+          const nextClip = this.oniStunTimer > 0 ? 'Stun' : this.isSprinting && this.speed > 0.4 ? 'Chase' : 'Walk';
+          const nextAction = this.oniActions.get(nextClip);
+          if (nextAction && this.oniActiveActionName !== nextClip) {
+            const prev = this.oniActions.get(this.oniActiveActionName);
+            nextAction.reset().fadeIn(0.16).play();
+            if (prev) prev.fadeOut(0.16);
+            this.oniActiveActionName = nextClip;
           }
+          if (nextAction) {
+            nextAction.timeScale =
+              nextClip === 'Stun'
+                ? 1.0
+                : nextClip === 'Chase'
+                  ? Math.max(0.85, this.speed / 5.5)
+                  : this.speed > 0.35
+                    ? Math.max(0.75, this.speed / 3.4)
+                    : 0.12;
+          }
+          this.oniMixer.update(dt);
         }
-        this.mixer.update(dt);
       } else {
-        this.playerGroup.scale.y = this.isCrouching ? 0.72 : 1.0;
-        const swing = this.speed > 0.5 ? Math.sin(this.walkAnimTime) * (this.isSprinting ? 0.85 : 0.48) : 0;
-        if (this.leftLeg) this.leftLeg.rotation.x = swing;
-        if (this.rightLeg) this.rightLeg.rotation.x = -swing;
-        if (this.leftArm) this.leftArm.rotation.x = -swing * 0.8;
-        if (this.rightArm) this.rightArm.rotation.x = this.flashlightOn ? 0.95 + this.pitch * 0.5 : swing * 0.8;
+        this.playerGroup.position.set(this.x, this.y, this.z);
+        this.playerGroup.rotation.y = this.yaw;
+
+        if (this.mixer) {
+          this.playerGroup.scale.y = 1.0;
+          const nextClip = this.isCrouching
+            ? 'Crouch'
+            : this.speed > 0.35
+              ? this.isSprinting
+                ? 'Sprint'
+                : 'Walk'
+              : 'Idle';
+          const nextAction = this.actions.get(nextClip);
+          if (nextAction && this.activeActionName !== nextClip) {
+            const prevAction = this.actions.get(this.activeActionName);
+            nextAction.reset().fadeIn(0.15).play();
+            if (prevAction) prevAction.fadeOut(0.15);
+            this.activeActionName = nextClip;
+          }
+          if (nextAction) {
+            if (nextClip === 'Crouch') {
+              nextAction.timeScale = this.speed > 0.2 ? 1.0 : 0.08;
+            } else if (nextClip === 'Walk') {
+              nextAction.timeScale = Math.max(0.75, this.speed / 4.2);
+            } else if (nextClip === 'Sprint') {
+              nextAction.timeScale = Math.max(0.9, this.speed / 6.8);
+            } else {
+              nextAction.timeScale = 1.0;
+            }
+          }
+          this.mixer.update(dt);
+        } else {
+          this.playerGroup.scale.y = this.isCrouching ? 0.72 : 1.0;
+          const swing = this.speed > 0.5 ? Math.sin(this.walkAnimTime) * (this.isSprinting ? 0.85 : 0.48) : 0;
+          if (this.leftLeg) this.leftLeg.rotation.x = swing;
+          if (this.rightLeg) this.rightLeg.rotation.x = -swing;
+          if (this.leftArm) this.leftArm.rotation.x = -swing * 0.8;
+          if (this.rightArm) this.rightArm.rotation.x = this.flashlightOn ? 0.95 + this.pitch * 0.5 : swing * 0.8;
+        }
       }
 
       const pivotX = this.x;
-      const pivotY = this.y + (this.isCrouching ? 1.05 : 1.52);
+      const pivotY = this.y + (isOni ? 2.15 : this.isCrouching ? 1.05 : 1.52);
       const pivotZ = this.z;
 
       const camDirX = Math.sin(this.yaw) * Math.cos(this.pitch);
@@ -641,7 +782,8 @@ export class PlayerController {
       const ndy = camDirY / dirLen;
       const ndz = camDirZ / dirLen;
 
-      const hitDist = this.collision.raycastDistance(pivotX, pivotY, pivotZ, ndx, ndy, ndz, 3.35);
+      const maxCamDist = isOni ? 4.2 : 3.35;
+      const hitDist = this.collision.raycastDistance(pivotX, pivotY, pivotZ, ndx, ndy, ndz, maxCamDist);
       const dist = Math.max(0.65, hitDist - 0.28);
 
       this.camera.position.set(pivotX + ndx * dist, pivotY + ndy * dist, pivotZ + ndz * dist);
@@ -652,24 +794,19 @@ export class PlayerController {
       }
     }
 
-    // 白い息演出（TPS 視点時のみ表示して FPS 中央視界を遮らない）
-    this.breathTimer = (this.breathTimer + dt * (this.isSprinting ? 1.6 : 0.7)) % 1;
-    const bMat = this.breathPuff.material as THREE.MeshBasicMaterial;
-    if (this.viewMode === 'tps' && this.breathTimer < 0.55 && !this.hidingSpot) {
-      this.breathPuff.visible = true;
-      const p = this.breathTimer / 0.55;
-      bMat.opacity = Math.sin(p * Math.PI) * 0.14;
-      this.breathPuff.scale.setScalar(0.55 + p * 1.15);
-      this.breathPuff.position.set(
-        this.x + forwardX * (0.28 + p * 0.5),
-        this.y + (this.isCrouching ? 0.95 : 1.56) + p * 0.25,
-        this.z + forwardZ * (0.28 + p * 0.5)
-      );
-    } else {
-      this.breathPuff.visible = false;
-      bMat.opacity = 0;
+    // 単独息メッシュは非表示（BreathSystem のソフト粒子で描画）
+    this.breathTimer = (this.breathTimer + dt) % 1;
+    this.breathPuff.visible = false;
+
+    if (this.role === 'oni') {
+      this.spotLight.intensity = 0;
+      this.beamCone.visible = false;
+      this.oniVisionLight.intensity = this.oniStunTimer > 0 ? 4 : 15;
+      this.oniVisionLight.position.set(this.x + forwardX * 2.5, this.y + 2.3, this.z + forwardZ * 2.5);
+      return;
     }
 
+    this.oniVisionLight.intensity = 0;
     let lightIntensity = this.flashlightOn && !this.hidingSpot ? 44 : 0;
     if (this.flashBurstTimer > 0 && !this.hidingSpot) {
       lightIntensity = Math.max(lightIntensity, 44 + (this.flashBurstTimer / 0.42) * 145);

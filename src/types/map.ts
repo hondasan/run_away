@@ -1,5 +1,29 @@
 export type Difficulty = 'normal' | 'hard' | 'nightmare';
+export type GameMode = 'escape' | 'oni';
 export type SpawnArea = 'random' | 'sumikawa5' | 'hiragishi';
+
+export type AchievementId =
+  | 'first_escape'
+  | 'ghost_escape'
+  | 'multi_chaser_clear'
+  | 'first_oni_win'
+  | 'full_infection'
+  | 'speed_hunter';
+
+export interface AchievementDef {
+  id: AchievementId;
+  title: string;
+  desc: string;
+}
+
+export const ACHIEVEMENTS: AchievementDef[] = [
+  { id: 'first_escape', title: '生還者', desc: '逃走モードで澄川駅へ初めて脱出する' },
+  { id: 'ghost_escape', title: '雪夜の影', desc: '逃走モードで一度も鬼に見つからず脱出する' },
+  { id: 'multi_chaser_clear', title: '包囲網突破', desc: '追跡者3体以上で澄川駅へ脱出する' },
+  { id: 'first_oni_win', title: '闇夜の狩人', desc: '鬼モードで過半数の逃走者を捕獲して勝利する' },
+  { id: 'full_infection', title: '完全感染', desc: '鬼モードで逃走者を1人も逃さず全員捕獲する' },
+  { id: 'speed_hunter', title: '電光石火', desc: '鬼モードを90秒以内に勝利する' },
+];
 
 export interface DifficultySettings {
   label: string;
@@ -171,8 +195,15 @@ export interface TrailPoint {
   z: number;
 }
 
+export interface GameEventMarker {
+  x: number;
+  z: number;
+  kind: 'infect' | 'escape';
+}
+
 export interface GameResult {
-  outcome: 'escaped' | 'caught';
+  mode: GameMode;
+  outcome: 'escaped' | 'caught' | 'oni_win' | 'oni_lose';
   elapsedSec: number;
   difficulty: Difficulty;
   chaserCount: number;
@@ -186,6 +217,12 @@ export interface GameResult {
   isNewBest: boolean;
   playerTrail: TrailPoint[];
   chaserTrails: TrailPoint[][];
+  survivorTrails?: TrailPoint[][];
+  survivorCount?: number;
+  infectedCount?: number;
+  escapedCount?: number;
+  eventMarkers?: GameEventMarker[];
+  newlyUnlocked?: AchievementId[];
 }
 
 export interface GameSettings {
@@ -205,6 +242,9 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
 export interface BestRecord {
   bestTimes: Partial<Record<Difficulty, number>>;
   totalClears: number;
+  oniWins: number;
+  oniBestTime?: number;
+  achievements: AchievementId[];
 }
 
 const SETTINGS_KEY = 'sumikawa_settings_v1';
@@ -239,16 +279,31 @@ export function saveGameSettings(settings: GameSettings): void {
 
 export function loadBestRecord(): BestRecord {
   try {
-    if (typeof localStorage === 'undefined') return { bestTimes: {}, totalClears: 0 };
+    if (typeof localStorage === 'undefined') {
+      return { bestTimes: {}, totalClears: 0, oniWins: 0, achievements: [] };
+    }
     const raw = localStorage.getItem(BEST_KEY);
-    if (!raw) return { bestTimes: {}, totalClears: 0 };
+    if (!raw) return { bestTimes: {}, totalClears: 0, oniWins: 0, achievements: [] };
     const parsed = JSON.parse(raw) as Partial<BestRecord>;
     return {
       bestTimes: parsed.bestTimes ?? {},
       totalClears: typeof parsed.totalClears === 'number' ? parsed.totalClears : 0,
+      oniWins: typeof parsed.oniWins === 'number' ? parsed.oniWins : 0,
+      oniBestTime: typeof parsed.oniBestTime === 'number' ? parsed.oniBestTime : undefined,
+      achievements: Array.isArray(parsed.achievements) ? parsed.achievements : [],
     };
   } catch {
-    return { bestTimes: {}, totalClears: 0 };
+    return { bestTimes: {}, totalClears: 0, oniWins: 0, achievements: [] };
+  }
+}
+
+function saveBestRecord(rec: BestRecord): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(BEST_KEY, JSON.stringify(rec));
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -265,14 +320,73 @@ export function recordGameOutcome(
   if (isNewBest) {
     cur.bestTimes[difficulty] = elapsedSec;
   }
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(BEST_KEY, JSON.stringify(cur));
-    }
-  } catch {
-    // ignore
-  }
+  saveBestRecord(cur);
   return isNewBest;
+}
+
+export function recordOniOutcome(elapsedSec: number, won: boolean): boolean {
+  if (!won) return false;
+  const cur = loadBestRecord();
+  cur.oniWins += 1;
+  const isNewBest = cur.oniBestTime === undefined || elapsedSec < cur.oniBestTime;
+  if (isNewBest) {
+    cur.oniBestTime = elapsedSec;
+  }
+  saveBestRecord(cur);
+  return isNewBest;
+}
+
+export function evaluateAndSaveAchievements(params: {
+  mode: GameMode;
+  outcome: 'escaped' | 'caught' | 'oni_win' | 'oni_lose';
+  elapsedSec: number;
+  chaserCount: number;
+  encounters: number;
+  survivorCount?: number;
+  infectedCount?: number;
+}): AchievementId[] {
+  const rec = loadBestRecord();
+  const have = new Set<AchievementId>(rec.achievements);
+  const unlockedNow: AchievementId[] = [];
+  const grant = (id: AchievementId) => {
+    if (!have.has(id)) {
+      have.add(id);
+      unlockedNow.push(id);
+    }
+  };
+
+  if (params.mode === 'escape' && params.outcome === 'escaped') {
+    grant('first_escape');
+    if (params.encounters === 0) grant('ghost_escape');
+    if (params.chaserCount >= 3) grant('multi_chaser_clear');
+  } else if (params.mode === 'oni' && params.outcome === 'oni_win') {
+    grant('first_oni_win');
+    if (params.survivorCount && params.infectedCount === params.survivorCount) {
+      grant('full_infection');
+    }
+    if (params.elapsedSec <= 90) {
+      grant('speed_hunter');
+    }
+  }
+
+  if (unlockedNow.length > 0) {
+    rec.achievements = Array.from(have);
+    saveBestRecord(rec);
+  }
+  return unlockedNow;
+}
+
+export function computeOniRank(
+  infectedCount: number,
+  survivorCount: number,
+  elapsedSec: number
+): 'S' | 'A' | 'B' | 'C' {
+  if (survivorCount <= 0 || infectedCount * 2 < survivorCount) return 'C';
+  if (infectedCount === survivorCount) return 'S';
+  const ratio = infectedCount / survivorCount;
+  if (ratio >= 0.75 && elapsedSec <= 165) return 'A';
+  if (ratio >= 0.6) return 'A';
+  return 'B';
 }
 
 export function computeGameRank(

@@ -92,6 +92,7 @@ export function buildBuildings(
   const storeInteriorGeos: THREE.BufferGeometry[] = [];
   const storeGlassGeos: THREE.BufferGeometry[] = [];
   const storeCanopySnowGeos: THREE.BufferGeometry[] = [];
+  const storeGroundGlowGeos: THREE.BufferGeometry[] = [];
   let heroShopCount = 0;
 
   const balconyMats: THREE.Matrix4[] = [];
@@ -272,7 +273,8 @@ export function buildBuildings(
         storeFrameGeos,
         storeInteriorGeos,
         storeGlassGeos,
-        storeCanopySnowGeos
+        storeCanopySnowGeos,
+        storeGroundGlowGeos
       );
       heroShopCount++;
     }
@@ -310,15 +312,15 @@ export function buildBuildings(
       const mat = new THREE.MeshStandardMaterial({
         map: pbr.map,
         normalMap: pbr.normalMap,
-        normalScale: new THREE.Vector2(0.75, 0.75),
+        normalScale: new THREE.Vector2(0.92, 0.92),
         roughnessMap: pbr.roughnessMap,
         roughness: 1.0,
         emissiveMap: pbr.emissiveMap,
         emissive: new THREE.Color(0xffffff),
-        emissiveIntensity: cat === 'commercial' ? 1.2 : 0.92,
+        emissiveIntensity: cat === 'commercial' ? 1.24 : 0.96,
         vertexColors: true,
         metalness: 0.1,
-        envMapIntensity: 1.45,
+        envMapIntensity: 1.5,
       });
       const mesh = new THREE.Mesh(merged, mat);
       mesh.castShadow = true;
@@ -387,6 +389,24 @@ export function buildBuildings(
       );
     }
     storeCanopySnowGeos.forEach((g) => g.dispose());
+  }
+  if (storeGroundGlowGeos.length > 0) {
+    const mergedGlow = mergeGeometries(storeGroundGlowGeos, false);
+    if (mergedGlow) {
+      scene.add(
+        new THREE.Mesh(
+          mergedGlow,
+          new THREE.MeshBasicMaterial({
+            color: 0xffd28e,
+            transparent: true,
+            opacity: 0.14,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending,
+          })
+        )
+      );
+    }
+    storeGroundGlowGeos.forEach((g) => g.dispose());
   }
 
   if (metalRoofGeos.length > 0) {
@@ -589,7 +609,8 @@ function appendHeroStorefrontGeos(
   frameGeos: THREE.BufferGeometry[],
   interiorGeos: THREE.BufferGeometry[],
   glassGeos: THREE.BufferGeometry[],
-  canopySnowGeos: THREE.BufferGeometry[]
+  canopySnowGeos: THREE.BufferGeometry[],
+  groundGlowGeos: THREE.BufferGeometry[]
 ): void {
   let bestEdge: { mx: number; mz: number; len: number; nx: number; nz: number } | null = null;
   for (let i = 0; i < poly.length; i++) {
@@ -640,9 +661,10 @@ function appendHeroStorefrontGeos(
   pushBox(frameGeos, 0.12, 2.65, 0.22, w * 0.48, 1.45, 0.16);
   pushBox(frameGeos, 0.1, 2.65, 0.22, -0.78, 1.45, 0.17);
   pushBox(frameGeos, 0.1, 2.65, 0.22, 0.78, 1.45, 0.17);
-  // 庇（ひさし）本体＋庇上の積雪
+  // 庇（ひさし）本体＋庇上の積雪＋店先雪面への暖色光漏れ反射
   pushBox(frameGeos, w + 0.3, 0.16, 1.15, 0, 2.9, 0.58);
   pushBox(canopySnowGeos, w + 0.22, 0.12, 1.05, 0, 3.04, 0.56);
+  pushBox(groundGlowGeos, w + 0.6, 0.04, 2.6, 0, 0.16, 1.45);
 }
 
 function attachBuildingFasciaSign(

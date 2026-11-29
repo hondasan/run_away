@@ -1,0 +1,158 @@
+import * as THREE from 'three';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+
+const COAT_TINTS = [0x9eb8d8, 0x8fb8a0, 0xc29e82, 0xa8aebc, 0xc48b92, 0x8eb8c2, 0xb8b288, 0x9aa4c8];
+const BEANIE_TINTS = [0x883038, 0x2a5448, 0x5c422c, 0x3b4458, 0x7a2a48, 0x265266, 0x625828, 0x463a68];
+
+export class SurvivorMesh {
+  public readonly group = new THREE.Group();
+  private mixer: THREE.AnimationMixer | null = null;
+  private readonly actions = new Map<string, THREE.AnimationAction>();
+  private activeActionName = '';
+  private readonly beamMesh: THREE.Mesh;
+  private readonly pulseRing: THREE.Mesh;
+  private readonly spotLight: THREE.PointLight | null = null;
+
+  constructor(variant: number, playerGltf?: GLTF | null) {
+    const coatTint = COAT_TINTS[variant % COAT_TINTS.length];
+    const hatTint = BEANIE_TINTS[variant % BEANIE_TINTS.length];
+
+    if (playerGltf) {
+      const root = SkeletonUtils.clone(playerGltf.scene);
+      root.rotation.y = Math.PI; // Blender +Y -> Three -Z のため +Z 前方へ反転
+      root.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const mesh = obj as THREE.Mesh;
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          if (Array.isArray(mesh.material)) {
+            mesh.material = mesh.material.map((m) => this.tintMaterial(m, coatTint, hatTint));
+          } else if (mesh.material) {
+            mesh.material = this.tintMaterial(mesh.material, coatTint, hatTint);
+          }
+        }
+      });
+      this.group.add(root);
+
+      this.mixer = new THREE.AnimationMixer(root);
+      for (const clip of playerGltf.animations) {
+        this.actions.set(clip.name, this.mixer.clipAction(clip));
+      }
+      const initial = this.actions.get('Walk') ?? this.actions.values().next().value;
+      if (initial) {
+        initial.play();
+        this.activeActionName = initial.getClip().name;
+      }
+    } else {
+      const body = new THREE.Mesh(
+        new THREE.CapsuleGeometry(0.24, 0.85, 6, 10),
+        new THREE.MeshStandardMaterial({ color: coatTint, roughness: 0.72 })
+      );
+      body.position.y = 0.85;
+      const head = new THREE.Mesh(
+        new THREE.SphereGeometry(0.14, 12, 10),
+        new THREE.MeshStandardMaterial({ color: 0xd9b39c, roughness: 0.65 })
+      );
+      head.position.y = 1.56;
+      this.group.add(body, head);
+    }
+
+    // 右手懐中電灯の前方光筋（+Z 方向へ伸びる）
+    const coneGeo = new THREE.ConeGeometry(1.5, 8.5, 14, 1, true);
+    coneGeo.translate(0, -4.25, 0);
+    coneGeo.rotateX(-Math.PI / 2);
+    const coneMat = new THREE.MeshBasicMaterial({
+      color: 0xffeacc,
+      transparent: true,
+      opacity: 0.14,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    this.beamMesh = new THREE.Mesh(coneGeo, coneMat);
+    this.beamMesh.position.set(0.22, 0.95, 0.16);
+    this.group.add(this.beamMesh);
+
+    this.spotLight = new THREE.PointLight(0xffebc8, 0, 14, 1.6);
+    this.spotLight.position.set(0, 1.4, 0.9);
+    this.group.add(this.spotLight);
+
+    // 気配パルス感知時に足元へ浮かぶ赤いパルスリング
+    const ringGeo = new THREE.RingGeometry(0.55, 0.85, 24);
+    ringGeo.rotateX(-Math.PI / 2);
+    this.pulseRing = new THREE.Mesh(
+      ringGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xff3b52,
+        transparent: true,
+        opacity: 0.82,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      })
+    );
+    this.pulseRing.position.y = 0.16;
+    this.pulseRing.visible = false;
+    this.group.add(this.pulseRing);
+  }
+
+  private tintMaterial(mat: THREE.Material, coatTint: number, hatTint: number): THREE.Material {
+    if (!(mat instanceof THREE.MeshStandardMaterial)) return mat;
+    const cloned = mat.clone();
+    cloned.envMapIntensity = 1.35;
+    if (cloned.name.includes('Parka')) {
+      cloned.color.setHex(coatTint);
+    } else if (cloned.name.includes('Beanie')) {
+      cloned.color.setHex(hatTint);
+    }
+    return cloned;
+  }
+
+  public update(
+    dt: number,
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    speed: number,
+    crouching: boolean,
+    flashlightOn: boolean,
+    enablePointLight: boolean,
+    pulseVisible: boolean
+  ): void {
+    this.group.position.set(x, y, z);
+    this.group.rotation.y = yaw;
+    this.beamMesh.visible = flashlightOn && !crouching;
+    if (this.spotLight) {
+      this.spotLight.intensity = flashlightOn && enablePointLight ? 9.5 : 0;
+    }
+    this.pulseRing.visible = pulseVisible;
+    if (pulseVisible) {
+      const s = 0.95 + Math.sin(performance.now() * 0.008) * 0.2;
+      this.pulseRing.scale.set(s, 1, s);
+    }
+
+    if (this.mixer) {
+      const nextClip = crouching
+        ? 'Crouch'
+        : speed > 0.35
+          ? speed > 4.6
+            ? 'Sprint'
+            : 'Walk'
+          : 'Idle';
+      const nextAction = this.actions.get(nextClip);
+      if (nextAction && this.activeActionName !== nextClip) {
+        const prev = this.actions.get(this.activeActionName);
+        nextAction.reset().fadeIn(0.14).play();
+        if (prev) prev.fadeOut(0.14);
+        this.activeActionName = nextClip;
+      }
+      if (nextAction) {
+        if (nextClip === 'Sprint') nextAction.timeScale = Math.max(0.9, speed / 6.2);
+        else if (nextClip === 'Walk') nextAction.timeScale = Math.max(0.75, speed / 3.9);
+        else nextAction.timeScale = 1.0;
+      }
+      this.mixer.update(dt);
+    }
+  }
+}

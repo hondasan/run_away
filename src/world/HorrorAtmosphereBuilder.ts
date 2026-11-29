@@ -142,15 +142,17 @@ export function buildHorrorAtmosphere(
     }
   }
 
-  // 暗い住宅街の路地角にも数体配置
+  // 暗い住宅街の路地角にも数体配置（車道・建物内を除外）
   for (let i = 13; i < navGraph.nodes.length && watcherTargets.length < 28; i += 97) {
     const n = navGraph.nodes[i];
     if (n.roadType !== 'residential' || !inSafeBounds(n.x, n.z, 30)) continue;
     if (Math.hypot(n.x - goal.x, n.z - goal.z) < 42) continue;
     const nb = n.neighbors.length > 0 ? navGraph.nodes[n.neighbors[0]] : null;
     const yaw = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
-    const sx = n.x + Math.cos(yaw) * 3.2;
-    const sz = n.z - Math.sin(yaw) * 3.2;
+    const roadHalf = mapData.getRoadHalfWidthAt(n.x, n.z, n.roadType);
+    const sx = n.x + Math.cos(yaw) * (roadHalf + 1.15);
+    const sz = n.z - Math.sin(yaw) * (roadHalf + 1.15);
+    if (mapData.isPointOnCarriageway(sx, sz, 0.5) || mapData.isPointInAnyBuilding(sx, sz, 0.6)) continue;
     if (watcherTargets.some((w) => Math.hypot(w.x - sx, w.z - sz) < 75)) continue;
     watcherTargets.push({ x: sx, z: sz, yaw: yaw + Math.PI * 0.5 });
   }
@@ -395,15 +397,17 @@ function buildStreetHorrorProps(
     footTrials++;
   }
 
-  // 2. 雪に突き刺さった壊れた黒い傘（18本）
+  // 2. 雪に突き刺さった壊れた黒い傘（18本・路肩のみ）
   const umbClothMat = new THREE.MeshStandardMaterial({ color: 0x0b0d12, roughness: 0.85, side: THREE.DoubleSide });
   const umbPoleMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, metalness: 0.6, roughness: 0.4 });
   let umbCount = 0;
   for (let i = 41; i < navGraph.nodes.length && umbCount < 18; i += 149) {
     const n = navGraph.nodes[i];
     if (!inSafeBounds(n.x, n.z, 26)) continue;
-    const ux = n.x + ((umbCount % 2 === 0 ? 1 : -1) * 2.7);
-    const uz = n.z + 1.2;
+    const sidePad = mapData.getRoadHalfWidthAt(n.x, n.z, n.roadType) + 0.9;
+    const ux = n.x + (umbCount % 2 === 0 ? 1 : -1) * sidePad;
+    const uz = n.z + 1.0;
+    if (mapData.isPointOnCarriageway(ux, uz, 0.4) || mapData.isPointInAnyBuilding(ux, uz, 0.5)) continue;
     const uy = mapData.getElevation(ux, uz);
     const ug = new THREE.Group();
     ug.position.set(ux, uy + 0.08, uz);

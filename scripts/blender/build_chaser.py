@@ -69,7 +69,7 @@ def generate_chaser_skin_textures():
     height = blotch * 0.6 + pores * 0.8
     gx = np.roll(height, -1, axis=1) - np.roll(height, 1, axis=1)
     gy = np.roll(height, -1, axis=0) - np.roll(height, 1, axis=0)
-    strength = 1.8
+    strength = 2.2
     nx = -gx * strength
     ny = -gy * strength
     nz = np.ones_like(nx)
@@ -96,10 +96,10 @@ def generate_suit_textures():
     weave = ((xx + yy) % 2) * 0.03 + (((xx - yy) % 4) == 0) * 0.02
     rng = np.random.default_rng(7)
     noise = rng.normal(0.0, 0.015, (S, S))
-    base = np.clip(0.065 + weave + noise, 0.03, 0.14)
+    base = np.clip(0.072 + weave + noise, 0.035, 0.16)
     a = np.ones_like(base)
-    albedo = np.stack([base * 0.88, base * 0.94, base * 1.35, a], axis=-1)
-    rough_v = np.clip(0.68 + weave * 2.0 + noise, 0.55, 0.88)
+    albedo = np.stack([base * 0.85, base * 0.92, base * 1.42, a], axis=-1)
+    rough_v = np.clip(0.54 + weave * 2.0 + noise, 0.42, 0.78)
     rough = np.stack([rough_v, rough_v, rough_v, a], axis=-1)
     return (
         make_packed_image("ChaserSuitAlbedo", albedo, "sRGB"),

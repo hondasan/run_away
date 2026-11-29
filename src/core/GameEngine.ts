@@ -8,22 +8,31 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { ChaserAI } from '../ai/ChaserAI';
 import { ChaserMesh } from '../ai/ChaserMesh';
 import { NavGraph } from '../ai/NavGraph';
+import { SurvivorAI } from '../ai/SurvivorAI';
+import { SurvivorMesh } from '../ai/SurvivorMesh';
 import { SoundEngine } from '../audio/SoundEngine';
+import { BreathSystem } from '../effects/BreathSystem';
+import { FootprintSystem } from '../effects/FootprintSystem';
 import { SnowSystem } from '../effects/SnowSystem';
 import { CollisionSystem } from '../physics/CollisionSystem';
 import { PlayerController } from '../player/PlayerController';
 import {
   computeGameRank,
+  computeOniRank,
   DIFFICULTY_CONFIG,
+  evaluateAndSaveAchievements,
   loadGameSettings,
   recordGameOutcome,
+  recordOniOutcome,
   type Difficulty,
+  type GameEventMarker,
+  type GameMode,
   type GameSettings,
   type SpawnArea,
   type SumikawaMapData,
   type TrailPoint,
 } from '../types/map';
-import { HudAndScreens } from '../ui/HudAndScreens';
+import { HudAndScreens, type OniHudState } from '../ui/HudAndScreens';
 import { buildBuildings } from '../world/BuildingBuilder';
 import { buildHorrorAtmosphere, type HorrorAtmosphereController } from '../world/HorrorAtmosphereBuilder';
 import { buildLandmarks, type LandmarkController } from '../world/LandmarkBuilder';
@@ -85,12 +94,18 @@ export class GameEngine {
   private skyDome: THREE.Mesh | null = null;
 
   private phase: EnginePhase = 'loading';
+  private mode: GameMode = 'escape';
   private difficulty: Difficulty = 'normal';
   private spawnArea: SpawnArea = 'random';
   private activeChaserCount = 1;
+  private activeSurvivorCount = 5;
   private settings: GameSettings = loadGameSettings();
-  private chasers: { ai: ChaserAI; mesh: ChaserMesh }[] = [];
+  private chasers: { ai: ChaserAI; mesh: ChaserMesh; stepAccum: number }[] = [];
+  private survivors: { ai: SurvivorAI; mesh: SurvivorMesh; stepAccum: number }[] = [];
   private chaserGltfAsset: GLTF | null = null;
+  private playerGltfAsset: GLTF | null = null;
+  private footprints: FootprintSystem | null = null;
+  private breaths: BreathSystem | null = null;
 
   private elapsedSec = 0;
   private startAddress = '';
@@ -104,8 +119,17 @@ export class GameEngine {
   private cuckooTimer = 0;
   private directorCalmTimer = 0;
   private trailSampleTimer = 0;
+  private playerStepAccum = 0;
+  private npcBreathTimer = 0;
+  private oniTeleportCooldown = 0;
+  private oniPulseCooldown = 0;
+  private oniPulseActiveTimer = 0;
+  private infectedCount = 0;
+  private escapedCount = 0;
   private playerTrail: TrailPoint[] = [];
   private chaserTrails: TrailPoint[][] = [];
+  private survivorTrails: TrailPoint[][] = [];
+  private eventMarkers: GameEventMarker[] = [];
   private jumpscareTimer = 0;
   private jumpscareTarget: ChaserAI | null = null;
   private titleAngle = 0;
@@ -144,9 +168,15 @@ export class GameEngine {
     this.composer.addPass(new OutputPass());
 
     this.ui = new HudAndScreens(uiRoot, {
-      onStart: (diff, area, count) => this.startGame(diff, area, count),
+      onStart: (mode, diff, area, count) => this.startGame(mode, diff, area, count),
       onResume: () => this.resumeFromPause(),
-      onRetry: () => this.startGame(this.difficulty, this.spawnArea, this.activeChaserCount),
+      onRetry: () =>
+        this.startGame(
+          this.mode,
+          this.difficulty,
+          this.spawnArea,
+          this.mode === 'oni' ? this.activeSurvivorCount : this.activeChaserCount
+        ),
       onBackToTitle: () => this.returnToTitle(),
       onPauseRequest: () => {
         if (this.phase === 'playing') {
@@ -161,6 +191,8 @@ export class GameEngine {
       onTouchCrouchToggle: () => this.player?.toggleTouchCrouch() ?? false,
       onTouchFlashlightToggle: () => this.player?.toggleFlashlight(),
       onTouchFlashStrobe: () => this.player?.triggerFlashStrobe(),
+      onTouchOniTeleport: () => this.handleOniTeleport(),
+      onTouchOniPulse: () => this.handleOniSensePulse(),
       onTouchViewToggle: () => this.player?.toggleViewMode(),
       onTouchHideToggle: () => this.player?.toggleHide(),
     });
@@ -182,6 +214,7 @@ export class GameEngine {
       this.textures.loadPhotorealBuildingTextures(import.meta.env.BASE_URL),
     ]);
     this.chaserGltfAsset = assets.chaser;
+    this.playerGltfAsset = assets.player;
 
     this.ui.setLoadingStatus('札幌市南区澄川の3D地形と街並みを構築中...');
     this.mapData = new MapData(raw);
@@ -219,6 +252,8 @@ export class GameEngine {
         onFootstep: (sprinting, crouching) => this.sound.playSnowFootstep(sprinting, crouching),
         onFlashlightToggle: () => this.sound.playFlashlightClick(),
         onFlashStrobe: () => this.handleFlashStrobe(),
+        onOniTeleport: () => this.handleOniTeleport(),
+        onOniPulse: () => this.handleOniSensePulse(),
         onEnterHide: (spot) => {
           this.hides++;
           this.sound.playHideToggle();
@@ -236,6 +271,8 @@ export class GameEngine {
 
     this.ui.initMapData(this.mapData);
     this.snow = new SnowSystem(this.scene, this.textures.getSnowParticleTexture(), 3800);
+    this.footprints = new FootprintSystem(this.scene);
+    this.breaths = new BreathSystem(this.scene);
 
     this.phase = 'title';
     this.ui.showTitle();
@@ -304,59 +341,118 @@ export class GameEngine {
     this.horrorPass.enabled = settings.quality === 'high';
   }
 
-  private startGame(diff: Difficulty, area: SpawnArea, chaserCount: number): void {
+  private startGame(mode: GameMode, diff: Difficulty, area: SpawnArea, count: number): void {
     this.sound.init();
     this.sound.setMasterVolume(this.settings.masterVolume);
+    this.mode = mode;
     this.difficulty = diff;
     this.spawnArea = area;
-    this.activeChaserCount = Math.max(1, Math.min(5, chaserCount));
     const cfg = DIFFICULTY_CONFIG[diff];
 
-    (this.scene.fog as THREE.FogExp2).density = cfg.fogDensity * 1.06;
+    (this.scene.fog as THREE.FogExp2).density = (mode === 'oni' ? 0.017 : cfg.fogDensity) * 1.06;
     this.snow?.dispose(this.scene);
     this.snow = new SnowSystem(this.scene, this.textures.getSnowParticleTexture(), cfg.snowCount);
+    this.footprints?.clear();
+    this.breaths?.clear();
     this.sound.setWindIntensity(diff === 'nightmare' ? 1.0 : diff === 'hard' ? 0.6 : 0.3);
 
     for (const c of this.chasers) {
       this.scene.remove(c.mesh.group);
     }
     this.chasers = [];
+    for (const s of this.survivors) {
+      this.scene.remove(s.mesh.group);
+    }
+    this.survivors = [];
 
-    const candidates = this.mapData.getSpawnCandidates(320, 920, area);
-    const spawnNode = candidates[Math.floor(Math.random() * candidates.length)];
+    this.player.setRole(mode === 'oni' ? 'oni' : 'survivor', this.chaserGltfAsset);
     const goal = this.mapData.getGoalPosition();
 
-    const nb = spawnNode.neighbors.length > 0 ? this.navGraph.nodes[spawnNode.neighbors[0]] : null;
-    const initialYaw = nb ? Math.atan2(-(nb.x - spawnNode.x), -(nb.z - spawnNode.z)) : Math.random() * Math.PI * 2;
-    this.player.spawn(spawnNode.x, spawnNode.z, initialYaw);
-    this.prevPlayerX = spawnNode.x;
-    this.prevPlayerZ = spawnNode.z;
+    if (mode === 'escape') {
+      this.activeChaserCount = Math.max(1, Math.min(5, count));
+      const candidates = this.mapData.getSpawnCandidates(320, 920, area);
+      const spawnNode = candidates[Math.floor(Math.random() * candidates.length)];
 
-    const enemyNodes = this.navGraph.nodes.filter((n) => {
-      const dp = Math.hypot(n.x - spawnNode.x, n.z - spawnNode.z);
-      const dg = Math.hypot(n.x - goal.x, n.z - goal.z);
-      return dp >= 118 && dp <= 320 && dg >= 35;
-    });
+      const nb = spawnNode.neighbors.length > 0 ? this.navGraph.nodes[spawnNode.neighbors[0]] : null;
+      const initialYaw = nb ? Math.atan2(-(nb.x - spawnNode.x), -(nb.z - spawnNode.z)) : Math.random() * Math.PI * 2;
+      this.player.spawn(spawnNode.x, spawnNode.z, initialYaw);
+      this.prevPlayerX = spawnNode.x;
+      this.prevPlayerZ = spawnNode.z;
+      this.startAddress = this.mapData.getAddressLabel(spawnNode.x, spawnNode.z);
 
-    const skinPbr = this.textures.getChaserSkinPBR();
-    const spawnedPositions: { x: number; z: number }[] = [];
-    for (let i = 0; i < this.activeChaserCount; i++) {
-      const basePool = enemyNodes.length > 0 ? enemyNodes : this.navGraph.nodes;
-      const spreadPool = basePool.filter((n) =>
-        spawnedPositions.every((p) => Math.hypot(n.x - p.x, n.z - p.z) >= 75)
-      );
-      const pool = spreadPool.length > 0 ? spreadPool : basePool;
-      const en = pool[Math.floor(Math.random() * pool.length)];
-      spawnedPositions.push({ x: en.x, z: en.z });
+      const enemyNodes = this.navGraph.nodes.filter((n) => {
+        const dp = Math.hypot(n.x - spawnNode.x, n.z - spawnNode.z);
+        const dg = Math.hypot(n.x - goal.x, n.z - goal.z);
+        return dp >= 118 && dp <= 320 && dg >= 35;
+      });
 
-      const ai = new ChaserAI(en.x, en.z, this.mapData, this.navGraph, this.collision, cfg);
-      const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
-      this.scene.add(mesh.group);
-      this.chasers.push({ ai, mesh });
+      const skinPbr = this.textures.getChaserSkinPBR();
+      const spawnedPositions: { x: number; z: number }[] = [];
+      for (let i = 0; i < this.activeChaserCount; i++) {
+        const basePool = enemyNodes.length > 0 ? enemyNodes : this.navGraph.nodes;
+        const spreadPool = basePool.filter((n) =>
+          spawnedPositions.every((p) => Math.hypot(n.x - p.x, n.z - p.z) >= 75)
+        );
+        const pool = spreadPool.length > 0 ? spreadPool : basePool;
+        const en = pool[Math.floor(Math.random() * pool.length)];
+        spawnedPositions.push({ x: en.x, z: en.z });
+
+        const ai = new ChaserAI(en.x, en.z, this.mapData, this.navGraph, this.collision, cfg);
+        const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
+        this.scene.add(mesh.group);
+        this.chasers.push({ ai, mesh, stepAccum: 0 });
+      }
+      this.playerTrail = [{ x: spawnNode.x, z: spawnNode.z }];
+      this.chaserTrails = this.chasers.map((c) => [{ x: c.ai.x, z: c.ai.z }]);
+      this.survivorTrails = [];
+    } else {
+      // 鬼モード（増え鬼ハンター）：鬼プレイヤーは駅近辺、逃走者は遠方エリアから散開スポーン
+      this.activeSurvivorCount = Math.max(3, Math.min(8, count));
+      const oniPool = this.mapData.getSpawnCandidates(120, 240, area === 'random' ? 'random' : area);
+      const narrowOniPool = oniPool.filter((n) => {
+        const dg = Math.hypot(n.x - goal.x, n.z - goal.z);
+        return dg >= 110 && dg <= 260;
+      });
+      const finalOniPool = narrowOniPool.length > 0 ? narrowOniPool : oniPool;
+      const oniSpawn = finalOniPool[Math.floor(Math.random() * finalOniPool.length)];
+      const initialYaw = Math.atan2(-(goal.x - oniSpawn.x), -(goal.z - oniSpawn.z)) + Math.PI;
+      this.player.spawn(oniSpawn.x, oniSpawn.z, initialYaw);
+      this.prevPlayerX = oniSpawn.x;
+      this.prevPlayerZ = oniSpawn.z;
+      this.startAddress = this.mapData.getAddressLabel(oniSpawn.x, oniSpawn.z);
+
+      const survPool = this.mapData.getSpawnCandidates(340, 840, area).filter((n) => {
+        const dp = Math.hypot(n.x - oniSpawn.x, n.z - oniSpawn.z);
+        return dp >= 150;
+      });
+      const basePool = survPool.length >= this.activeSurvivorCount ? survPool : this.mapData.getSpawnCandidates(280, 920, 'random');
+      const usedPositions: { x: number; z: number }[] = [];
+
+      for (let i = 0; i < this.activeSurvivorCount; i++) {
+        const spread = basePool.filter((n) => usedPositions.every((p) => Math.hypot(n.x - p.x, n.z - p.z) >= 75));
+        const pool = spread.length > 0 ? spread : basePool;
+        const sn = pool[Math.floor(Math.random() * pool.length)];
+        usedPositions.push({ x: sn.x, z: sn.z });
+
+        const ai = new SurvivorAI(
+          i,
+          sn.x,
+          sn.z,
+          this.mapData,
+          this.navGraph,
+          this.collision,
+          this.propsCtrl.hidingSpots
+        );
+        const mesh = new SurvivorMesh(i, this.playerGltfAsset);
+        this.scene.add(mesh.group);
+        this.survivors.push({ ai, mesh, stepAccum: 0 });
+      }
+      this.playerTrail = [{ x: oniSpawn.x, z: oniSpawn.z }];
+      this.chaserTrails = [];
+      this.survivorTrails = this.survivors.map((s) => [{ x: s.ai.x, z: s.ai.z }]);
     }
 
     this.elapsedSec = 0;
-    this.startAddress = this.mapData.getAddressLabel(spawnNode.x, spawnNode.z);
     this.encounters = 0;
     this.hides = 0;
     this.flashHits = 0;
@@ -365,12 +461,18 @@ export class GameEngine {
     this.cuckooTimer = 0;
     this.directorCalmTimer = 0;
     this.trailSampleTimer = 0;
-    this.playerTrail = [{ x: spawnNode.x, z: spawnNode.z }];
-    this.chaserTrails = this.chasers.map((c) => [{ x: c.ai.x, z: c.ai.z }]);
+    this.playerStepAccum = 0;
+    this.npcBreathTimer = 0;
+    this.oniTeleportCooldown = 0;
+    this.oniPulseCooldown = 0;
+    this.oniPulseActiveTimer = 0;
+    this.infectedCount = 0;
+    this.escapedCount = 0;
+    this.eventMarkers = [];
     this.jumpscareTarget = null;
 
     this.phase = 'playing';
-    this.ui.showPlaying(this.startAddress);
+    this.ui.showPlaying(this.startAddress, mode);
     this.requestPointerLock();
   }
 
@@ -387,6 +489,12 @@ export class GameEngine {
       this.scene.remove(c.mesh.group);
     }
     this.chasers = [];
+    for (const s of this.survivors) {
+      this.scene.remove(s.mesh.group);
+    }
+    this.survivors = [];
+    this.footprints?.clear();
+    this.breaths?.clear();
     this.sound.updateProximity(0.016, false, 999, 0, false);
     this.ui.showTitle();
     if (document.pointerLockElement) {
@@ -443,6 +551,20 @@ export class GameEngine {
     });
 
     window.addEventListener('keydown', (e) => {
+      if (e.code === 'KeyP' || e.code === 'Escape') {
+        if (this.phase === 'playing') {
+          this.phase = 'paused';
+          this.ui.showPause(true);
+          if (document.pointerLockElement) {
+            document.exitPointerLock();
+          }
+          return;
+        }
+        if (this.phase === 'paused') {
+          this.resumeFromPause();
+          return;
+        }
+      }
       if (this.phase === 'playing') {
         if (e.code === 'KeyM') {
           this.ui.cycleMapMode();
@@ -547,9 +669,72 @@ export class GameEngine {
     }
   }
 
+  private handleOniTeleport(): void {
+    if (this.mode !== 'oni' || this.phase !== 'playing') return;
+    if (this.oniTeleportCooldown > 0) {
+      this.ui.showChaseToast(`接近ワープ準備中（あと${Math.ceil(this.oniTeleportCooldown)}秒）`, 'flash', 1.3);
+      return;
+    }
+    const active = this.survivors.filter((s) => s.ai.isActive());
+    if (active.length === 0) return;
+
+    // 駅へ最も近い、または捕獲可能な逃走者を優先ターゲットにする
+    const goal = this.stationCtrl.goalPosition;
+    active.sort(
+      (a, b) =>
+        Math.hypot(a.ai.x - goal.x, a.ai.z - goal.z) - Math.hypot(b.ai.x - goal.x, b.ai.z - goal.z)
+    );
+    const target = active[0].ai;
+    const targetFwdX = Math.sin(target.yaw);
+    const targetFwdZ = Math.cos(target.yaw);
+
+    let bestNode = this.navGraph.nodes[this.navGraph.findNearestNode(target.x, target.z)];
+    let bestScore = -Infinity;
+    for (const n of this.navGraph.nodes) {
+      const d = Math.hypot(n.x - target.x, n.z - target.z);
+      if (d < 26 || d > 52) continue;
+      if (Math.hypot(n.x - goal.x, n.z - goal.z) < 18) continue;
+      const dx = (n.x - target.x) / (d || 1);
+      const dz = (n.z - target.z) / (d || 1);
+      const inFrontDot = dx * targetFwdX + dz * targetFwdZ;
+      // 30〜45m かつ視界外の死角道路ノードを優先
+      const distScore = 1 - Math.abs(d - 36) / 24;
+      const blindSpotScore = inFrontDot < 0.25 ? 1.5 : 0.2;
+      const score = distScore + blindSpotScore;
+      if (score > bestScore) {
+        bestScore = score;
+        bestNode = n;
+      }
+    }
+
+    const facingYaw = Math.atan2(-(target.x - bestNode.x), -(target.z - bestNode.z));
+    this.player.teleportTo(bestNode.x, bestNode.z, facingYaw);
+    this.prevPlayerX = bestNode.x;
+    this.prevPlayerZ = bestNode.z;
+    this.oniTeleportCooldown = 18;
+    this.sound.playOniTeleport();
+    this.ui.triggerScreenFlash();
+    this.ui.showChaseToast('接近ワープ！逃走者の近くの死角道路へ転移した', 'flash', 2.1);
+  }
+
+  private handleOniSensePulse(): void {
+    if (this.mode !== 'oni' || this.phase !== 'playing') return;
+    if (this.oniPulseCooldown > 0) {
+      this.ui.showChaseToast(`気配パルス準備中（あと${Math.ceil(this.oniPulseCooldown)}秒）`, 'flash', 1.3);
+      return;
+    }
+    this.oniPulseCooldown = 10;
+    this.oniPulseActiveTimer = 6.0;
+    this.sound.playOniPulse();
+    this.ui.showChaseToast('気配パルス発動！逃走者の足跡と方向が浮かび上がる', 'danger', 2.4);
+  }
+
   private updatePlaying(dt: number): void {
     this.elapsedSec += dt;
     const cfg = DIFFICULTY_CONFIG[this.difficulty];
+    if (this.oniTeleportCooldown > 0) this.oniTeleportCooldown = Math.max(0, this.oniTeleportCooldown - dt);
+    if (this.oniPulseCooldown > 0) this.oniPulseCooldown = Math.max(0, this.oniPulseCooldown - dt);
+    if (this.oniPulseActiveTimer > 0) this.oniPulseActiveTimer = Math.max(0, this.oniPulseActiveTimer - dt);
 
     let nearestDist = Infinity;
     let nearestChaser: ChaserAI | null = null;
@@ -558,74 +743,133 @@ export class GameEngine {
     let anySeeing = false;
     let anyStunned = false;
 
-    for (const c of this.chasers) {
-      const d = Math.hypot(c.ai.x - this.player.x, c.ai.z - this.player.z);
-      if (d < nearestDist) {
-        nearestDist = d;
-        nearestChaser = c.ai;
+    if (this.mode === 'escape') {
+      for (const c of this.chasers) {
+        const d = Math.hypot(c.ai.x - this.player.x, c.ai.z - this.player.z);
+        if (d < nearestDist) {
+          nearestDist = d;
+          nearestChaser = c.ai;
+        }
+        if (c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE') anyChasing = true;
+        if (c.ai.speed > 0.3) anyMoving = true;
+        if (c.ai.hasDirectSight) anySeeing = true;
+        if (c.ai.stunTimer > 0) anyStunned = true;
       }
-      if (c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE') anyChasing = true;
-      if (c.ai.speed > 0.3) anyMoving = true;
-      if (c.ai.hasDirectSight) anySeeing = true;
-      if (c.ai.stunTimer > 0) anyStunned = true;
     }
 
     this.player.update(dt, nearestDist, cfg.flickerOnNear);
-    this.distanceMeters += Math.hypot(this.player.x - this.prevPlayerX, this.player.z - this.prevPlayerZ);
+    const stepDelta = Math.hypot(this.player.x - this.prevPlayerX, this.player.z - this.prevPlayerZ);
+    this.distanceMeters += stepDelta;
     this.prevPlayerX = this.player.x;
     this.prevPlayerZ = this.player.z;
-    this.sound.updateBreathPant(dt, this.player.stamina, this.player.isSprinting);
 
-    const snap = this.getPlayerSnapshot();
-
-    for (const c of this.chasers) {
-      c.ai.update(dt, snap);
-      if (c.ai.justSpotted) {
-        this.encounters++;
-        this.player.triggerAdrenaline(2.0);
-        this.player.triggerCameraShake(0.035, 0.2);
-        this.sound.playEncounterStinger();
-      }
-      if (c.ai.justLostSight) {
-        this.sightBreaks++;
-        this.sound.playSightBreakCue();
-      }
-      c.mesh.update(
-        dt,
-        c.ai.x,
-        c.ai.y,
-        c.ai.z,
-        c.ai.yaw,
-        c.ai.speed,
-        c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE',
-        this.player.x,
-        this.player.z,
-        c.ai.stunTimer > 0,
-        c.ai.alertPauseTimer > 0
-      );
-
-      if (c.ai.caughtTriggered) {
-        this.triggerJumpscare(c.ai);
-        return;
+    if (!this.player.hidingSpot && stepDelta > 0.001) {
+      this.playerStepAccum += stepDelta;
+      if (this.playerStepAccum >= 0.72) {
+        this.playerStepAccum = 0;
+        const moveYaw = this.player.yaw + Math.PI;
+        const stepSurf = this.mapData.isPointOnCarriageway(this.player.x, this.player.z, 0) ? 0.145 : 0.275;
+        this.footprints?.addStep(
+          this.player.x,
+          this.player.y,
+          this.player.z,
+          moveYaw,
+          this.mode === 'escape',
+          this.mode === 'oni' ? 1.3 : 1.0,
+          stepSurf
+        );
       }
     }
 
-    if (!anyChasing && nearestDist > 75) {
-      this.directorCalmTimer += dt;
-      if (this.directorCalmTimer > 25 && this.chasers.length > 0) {
+    this.npcBreathTimer += dt;
+    const emitNpcBreath = this.npcBreathTimer >= 0.72;
+    if (emitNpcBreath) {
+      this.npcBreathTimer = 0;
+      if (!this.player.hidingSpot && this.player.viewMode === 'tps') {
+        this.breaths?.spawn(
+          this.player.x,
+          this.player.y + (this.mode === 'oni' ? 2.15 : this.player.isCrouching ? 1.0 : 1.54),
+          this.player.z,
+          -Math.sin(this.player.yaw),
+          -Math.cos(this.player.yaw)
+        );
+      }
+    }
+
+    if (this.mode === 'escape') {
+      this.sound.updateBreathPant(dt, this.player.stamina, this.player.isSprinting);
+
+      const snap = this.getPlayerSnapshot();
+      for (const c of this.chasers) {
+        const prevX = c.ai.x;
+        const prevZ = c.ai.z;
+        c.ai.update(dt, snap);
+        c.stepAccum += Math.hypot(c.ai.x - prevX, c.ai.z - prevZ);
+        if (c.stepAccum >= 0.92) {
+          c.stepAccum = 0;
+          this.footprints?.addStep(c.ai.x, c.ai.y, c.ai.z, c.ai.yaw, false, 1.35);
+        }
+        if (emitNpcBreath && Math.hypot(c.ai.x - this.player.x, c.ai.z - this.player.z) < 42) {
+          this.breaths?.spawn(c.ai.x, c.ai.y + 2.18, c.ai.z, Math.sin(c.ai.yaw), Math.cos(c.ai.yaw));
+        }
+        if (c.ai.justSpotted) {
+          this.encounters++;
+          this.player.triggerAdrenaline(2.0);
+          this.player.triggerCameraShake(0.035, 0.2);
+          this.sound.playEncounterStinger();
+        }
+        if (c.ai.justLostSight) {
+          this.sightBreaks++;
+          this.sound.playSightBreakCue();
+        }
+        c.mesh.update(
+          dt,
+          c.ai.x,
+          c.ai.y,
+          c.ai.z,
+          c.ai.yaw,
+          c.ai.speed,
+          c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE',
+          this.player.x,
+          this.player.z,
+          c.ai.stunTimer > 0,
+          c.ai.alertPauseTimer > 0
+        );
+
+        if (c.ai.caughtTriggered) {
+          this.triggerJumpscare(c.ai);
+          return;
+        }
+      }
+
+      if (!anyChasing && nearestDist > 75) {
+        this.directorCalmTimer += dt;
+        if (this.directorCalmTimer > 25 && this.chasers.length > 0) {
+          this.directorCalmTimer = 0;
+          this.chasers[0].ai.steerPatrolNearPlayer(this.player.x, this.player.z);
+        }
+      } else {
         this.directorCalmTimer = 0;
-        this.chasers[0].ai.steerPatrolNearPlayer(this.player.x, this.player.z);
       }
     } else {
-      this.directorCalmTimer = 0;
+      // 鬼モード（増え鬼ハンター）更新
+      this.updateOniModeEntities(dt, emitNpcBreath);
     }
 
+    this.footprints?.update(dt, this.mode === 'oni', this.oniPulseActiveTimer > 0);
+    this.breaths?.update(dt, this.camera.position.x, this.camera.position.y, this.camera.position.z);
+
     this.trailSampleTimer += dt;
-    if (this.trailSampleTimer >= 0.5) {
+    if (this.trailSampleTimer >= 0.8) {
       this.trailSampleTimer = 0;
       this.playerTrail.push({ x: this.player.x, z: this.player.z });
       this.chasers.forEach((c, idx) => {
         this.chaserTrails[idx]?.push({ x: c.ai.x, z: c.ai.z });
+      });
+      this.survivors.forEach((s, idx) => {
+        if (s.ai.isActive()) {
+          this.survivorTrails[idx]?.push({ x: s.ai.x, z: s.ai.z });
+        }
       });
     }
 
@@ -646,7 +890,7 @@ export class GameEngine {
       this.player.y,
       this.player.z,
       this.player.yaw,
-      this.player.flashlightOn,
+      this.mode === 'escape' && this.player.flashlightOn,
       (pan) => this.sound.playEerieVanishCue(pan)
     );
     this.stationCtrl.update(dt, (lvl) => this.sound.playTrainRumble(lvl * 0.6));
@@ -675,23 +919,44 @@ export class GameEngine {
       }
     }
 
-    // 恐怖度に応じた自然な周辺減光（酔いやすい波打ち歪み・色収差は撤廃）
-    const terror = nearestDist < 34 ? Math.max(0, 1 - nearestDist / 34) : 0;
-    this.horrorPass.uniforms.uVignette.value = 0.34 + terror * 0.22;
+    if (this.mode === 'escape') {
+      const terror = nearestDist < 34 ? Math.max(0, 1 - nearestDist / 34) : 0;
+      this.horrorPass.uniforms.uVignette.value = 0.34 + terror * 0.22;
 
-    let pan = 0;
-    if (nearestChaser) {
-      const rightX = Math.cos(this.player.yaw);
-      const rightZ = -Math.sin(this.player.yaw);
-      const dx = nearestChaser.x - this.player.x;
-      const dz = nearestChaser.z - this.player.z;
-      const d = Math.hypot(dx, dz) || 1;
-      pan = (dx * rightX + dz * rightZ) / d;
+      let pan = 0;
+      if (nearestChaser) {
+        const rightX = Math.cos(this.player.yaw);
+        const rightZ = -Math.sin(this.player.yaw);
+        const dx = nearestChaser.x - this.player.x;
+        const dz = nearestChaser.z - this.player.z;
+        const d = Math.hypot(dx, dz) || 1;
+        pan = (dx * rightX + dz * rightZ) / d;
+      }
+      this.sound.updateProximity(dt, anyChasing, nearestDist, pan, anyMoving);
+    } else {
+      this.horrorPass.uniforms.uVignette.value = 0.24;
+      this.sound.updateProximity(dt, false, 999, 0, false);
     }
-    this.sound.updateProximity(dt, anyChasing, nearestDist, pan, anyMoving);
 
-    const nearbyHide = this.player.hidingSpot ? null : this.player.getNearestHidingSpot(3.0);
+    const nearbyHide = this.mode === 'escape' && !this.player.hidingSpot ? this.player.getNearestHidingSpot(3.0) : null;
     const location = this.mapData.getLocationContext(this.player.x, this.player.z);
+    const activeSurvivors = this.survivors.filter((s) => s.ai.isActive());
+    const oniHud: OniHudState | undefined =
+      this.mode === 'oni'
+        ? {
+            survivorsRemaining: activeSurvivors.length,
+            allyCount: this.chasers.length,
+            escapedCount: this.escapedCount,
+            totalSurvivors: this.activeSurvivorCount,
+            teleportCooldown: this.oniTeleportCooldown,
+            pulseCooldown: this.oniPulseCooldown,
+            pulseActiveTimer: this.oniPulseActiveTimer,
+            stunTimer: this.player.oniStunTimer,
+            survivorPositions: activeSurvivors.map((s) => ({ x: s.ai.x, z: s.ai.z })),
+            allyPositions: this.chasers.map((c) => ({ x: c.ai.x, z: c.ai.z })),
+          }
+        : undefined;
+
     this.ui.updateHud(
       dt,
       this.player.x,
@@ -709,13 +974,170 @@ export class GameEngine {
       this.player.flashCooldown,
       this.player.adrenalineTimer > 0,
       anySeeing,
-      anyStunned
+      anyStunned,
+      oniHud
     );
 
+    if (this.mode === 'escape') {
+      const goal = this.stationCtrl.goalPosition;
+      const distToGoal = Math.hypot(this.player.x - goal.x, this.player.z - goal.z);
+      if (distToGoal <= this.stationCtrl.goalRadius && !this.player.hidingSpot) {
+        this.finishGame('escaped');
+      }
+    } else if (this.infectedCount + this.escapedCount >= this.activeSurvivorCount) {
+      const won = this.infectedCount * 2 >= this.activeSurvivorCount;
+      this.finishGame(won ? 'oni_win' : 'oni_lose');
+    }
+  }
+
+  private updateOniModeEntities(dt: number, emitNpcBreath: boolean): void {
     const goal = this.stationCtrl.goalPosition;
-    const distToGoal = Math.hypot(this.player.x - goal.x, this.player.z - goal.z);
-    if (distToGoal <= this.stationCtrl.goalRadius && !this.player.hidingSpot) {
-      this.finishGame('escaped');
+    const goalRadius = this.stationCtrl.goalRadius;
+    const onis = [
+      { x: this.player.x, y: this.player.y, z: this.player.z },
+      ...this.chasers.map((c) => ({ x: c.ai.x, y: c.ai.y, z: c.ai.z })),
+    ];
+
+    const skinPbr = this.textures.getChaserSkinPBR();
+    const oniCfg = {
+      ...DIFFICULTY_CONFIG.hard,
+      chaserWalkSpeed: 3.9,
+      chaserChaseSpeed: 6.35,
+      visionRange: 30,
+      hearingRunRange: 32,
+    };
+
+    const spawnAllyAt = (x: number, z: number) => {
+      const ai = new ChaserAI(x, z, this.mapData, this.navGraph, this.collision, oniCfg);
+      const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
+      this.scene.add(mesh.group);
+      this.chasers.push({ ai, mesh, stepAccum: 0 });
+      this.chaserTrails.push([{ x, z }]);
+    };
+
+    // 1. 逃走者AIの更新と捕獲・駅到達判定
+    const distSorted = this.survivors
+      .map((s) => ({
+        s,
+        d: Math.hypot(s.ai.x - this.player.x, s.ai.z - this.player.z),
+      }))
+      .sort((a, b) => a.d - b.d);
+    const topLightIds = new Set(distSorted.slice(0, 2).map((item) => item.s.ai.id));
+
+    for (const entry of this.survivors) {
+      const s = entry.ai;
+      if (!s.isActive()) continue;
+      const prevX = s.x;
+      const prevZ = s.z;
+      s.update(dt, onis, goal, goalRadius);
+
+      entry.stepAccum += Math.hypot(s.x - prevX, s.z - prevZ);
+      if (entry.stepAccum >= 0.75) {
+        entry.stepAccum = 0;
+        const surf = this.mapData.isPointOnCarriageway(s.x, s.z, 0) ? 0.145 : 0.275;
+        this.footprints?.addStep(s.x, s.y, s.z, s.yaw, true, 1.0, surf);
+      }
+      if (emitNpcBreath && Math.hypot(s.x - this.player.x, s.z - this.player.z) < 42) {
+        this.breaths?.spawn(s.x, s.y + 1.54, s.z, Math.sin(s.yaw), Math.cos(s.yaw));
+      }
+
+      if (s.justFlashedOni) {
+        this.sound.playFlashStrobe();
+        const pd = Math.hypot(s.x - this.player.x, s.z - this.player.z);
+        if (pd < 12) {
+          this.player.applyStun(1.8);
+          this.ui.triggerScreenFlash();
+          this.ui.showChaseToast('逃走者が閃光で反撃してきた！', 'flash', 2.0);
+        }
+        for (const c of this.chasers) {
+          if (Math.hypot(c.ai.x - s.x, c.ai.z - s.z) < 14) {
+            c.ai.applyStun(2.2);
+          }
+        }
+      }
+
+      if (s.state === 'ESCAPED') {
+        this.escapedCount++;
+        this.scene.remove(entry.mesh.group);
+        this.eventMarkers.push({ x: goal.x, z: goal.z, kind: 'escape' });
+        const remain = this.activeSurvivorCount - this.infectedCount - this.escapedCount;
+        this.ui.showChaseToast(`逃走者が澄川駅へ逃げ込んだ！（残り ${remain}人）`, 'danger', 2.4);
+        continue;
+      }
+
+      const caughtByPlayer = Math.hypot(s.x - this.player.x, s.z - this.player.z) < 2.15;
+      const caughtByAlly = this.chasers.some((c) => Math.hypot(s.x - c.ai.x, s.z - c.ai.z) < 1.9);
+      if (caughtByPlayer || caughtByAlly) {
+        s.markInfected();
+        this.infectedCount++;
+        this.scene.remove(entry.mesh.group);
+        this.eventMarkers.push({ x: s.x, z: s.z, kind: 'infect' });
+        spawnAllyAt(s.x, s.z);
+        this.sound.playInfectionConvert();
+        const remain = this.activeSurvivorCount - this.infectedCount - this.escapedCount;
+        this.ui.showChaseToast(
+          caughtByPlayer
+            ? `捕獲成功！仲間鬼が増えた！（残り逃走 ${remain}人）`
+            : `仲間鬼が1人捕獲して感染させた！（残り ${remain}人）`,
+          'safe',
+          2.6
+        );
+        continue;
+      }
+
+      entry.mesh.update(
+        dt,
+        s.x,
+        s.y,
+        s.z,
+        s.yaw,
+        s.speed,
+        s.state === 'HIDE',
+        s.flashlightOn,
+        topLightIds.has(s.id),
+        this.oniPulseActiveTimer > 0
+      );
+    }
+
+    // 2. 増えた仲間AI鬼が最も近い生存逃走者を追跡
+    const activeSurvivors = this.survivors.filter((e) => e.ai.isActive());
+    if (activeSurvivors.length === 0) return;
+
+    for (const c of this.chasers) {
+      let bestTarget = activeSurvivors[0].ai;
+      let bestD = Infinity;
+      for (const e of activeSurvivors) {
+        const d = Math.hypot(e.ai.x - c.ai.x, e.ai.z - c.ai.z);
+        if (d < bestD) {
+          bestD = d;
+          bestTarget = e.ai;
+        }
+      }
+      const prevX = c.ai.x;
+      const prevZ = c.ai.z;
+      c.ai.update(dt, bestTarget.toPerceptionSnapshot());
+      c.ai.caughtTriggered = false;
+      c.stepAccum += Math.hypot(c.ai.x - prevX, c.ai.z - prevZ);
+      if (c.stepAccum >= 0.92) {
+        c.stepAccum = 0;
+        this.footprints?.addStep(c.ai.x, c.ai.y, c.ai.z, c.ai.yaw, false, 1.35);
+      }
+      if (emitNpcBreath && Math.hypot(c.ai.x - this.player.x, c.ai.z - this.player.z) < 42) {
+        this.breaths?.spawn(c.ai.x, c.ai.y + 2.18, c.ai.z, Math.sin(c.ai.yaw), Math.cos(c.ai.yaw));
+      }
+      c.mesh.update(
+        dt,
+        c.ai.x,
+        c.ai.y,
+        c.ai.z,
+        c.ai.yaw,
+        c.ai.speed,
+        c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE',
+        bestTarget.x,
+        bestTarget.z,
+        c.ai.stunTimer > 0,
+        c.ai.alertPauseTimer > 0
+      );
     }
   }
 
@@ -745,27 +1167,44 @@ export class GameEngine {
     }
   }
 
-  private finishGame(outcome: 'escaped' | 'caught'): void {
+  private finishGame(outcome: 'escaped' | 'caught' | 'oni_win' | 'oni_lose'): void {
     this.phase = 'result';
     if (document.pointerLockElement) {
       document.exitPointerLock();
     }
-    if (outcome === 'escaped') {
+    if (outcome === 'escaped' || outcome === 'oni_win') {
       this.sound.playStationClearChime();
     }
     this.sound.updateProximity(0.016, false, 999, 0, false);
 
-    const isNewBest = recordGameOutcome(this.difficulty, this.elapsedSec, outcome);
-    const rank = computeGameRank(
+    const isEscape = this.mode === 'escape';
+    const isNewBest = isEscape
+      ? recordGameOutcome(this.difficulty, this.elapsedSec, outcome === 'escaped' ? 'escaped' : 'caught')
+      : recordOniOutcome(this.elapsedSec, outcome === 'oni_win');
+
+    const rank = isEscape
+      ? computeGameRank(
+          outcome === 'escaped' ? 'escaped' : 'caught',
+          this.elapsedSec,
+          this.difficulty,
+          this.activeChaserCount,
+          this.encounters
+        )
+      : computeOniRank(this.infectedCount, this.activeSurvivorCount, this.elapsedSec);
+
+    const newlyUnlocked = evaluateAndSaveAchievements({
+      mode: this.mode,
       outcome,
-      this.elapsedSec,
-      this.difficulty,
-      this.activeChaserCount,
-      this.encounters
-    );
+      elapsedSec: this.elapsedSec,
+      chaserCount: this.activeChaserCount,
+      encounters: this.encounters,
+      survivorCount: this.activeSurvivorCount,
+      infectedCount: this.infectedCount,
+    });
 
     this.ui.showResult(
       {
+        mode: this.mode,
         outcome,
         elapsedSec: this.elapsedSec,
         difficulty: this.difficulty,
@@ -780,6 +1219,12 @@ export class GameEngine {
         isNewBest,
         playerTrail: this.playerTrail,
         chaserTrails: this.chaserTrails,
+        survivorTrails: this.mode === 'oni' ? this.survivorTrails : undefined,
+        survivorCount: this.mode === 'oni' ? this.activeSurvivorCount : undefined,
+        infectedCount: this.mode === 'oni' ? this.infectedCount : undefined,
+        escapedCount: this.mode === 'oni' ? this.escapedCount : undefined,
+        eventMarkers: this.eventMarkers,
+        newlyUnlocked,
       },
       this.mapData
     );

@@ -92,7 +92,7 @@ export function buildTerrain(
       const mat = new THREE.MeshStandardMaterial({
         map: roadPbr.map,
         normalMap: roadPbr.normalMap,
-        normalScale: new THREE.Vector2(0.95, 0.95),
+        normalScale: new THREE.Vector2(1.08, 1.08),
         roughnessMap: roadPbr.roughnessMap,
         roughness: 1.0,
         metalness,
@@ -105,9 +105,9 @@ export function buildTerrain(
     geos.forEach((g) => g.dispose());
   };
 
-  addRoadLayer(arterialRoadGeos, 'arterial', 0.14, 1.45);
-  addRoadLayer(residentialRoadGeos, 'residential', 0.08, 1.15);
-  addRoadLayer(footwayRoadGeos, 'footway', 0.05, 1.0);
+  addRoadLayer(arterialRoadGeos, 'arterial', 0.16, 1.65);
+  addRoadLayer(residentialRoadGeos, 'residential', 0.1, 1.32);
+  addRoadLayer(footwayRoadGeos, 'footway', 0.06, 1.1);
 
   if (sidewalkGeos.length > 0) {
     const mergedSw = mergeGeometries(sidewalkGeos, false);

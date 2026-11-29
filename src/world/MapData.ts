@@ -14,6 +14,16 @@ interface RoadBBox {
   maxZ: number;
 }
 
+interface BuildingBBox {
+  poly: [number, number][];
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+const SPATIAL_CELL = 40;
+
 const ROAD_PRIORITY: Record<NavNode['roadType'], number> = {
   footway: 0,
   residential: 1,
@@ -30,6 +40,27 @@ function pointToSegDist(px: number, pz: number, ax: number, az: number, bx: numb
   return Math.hypot(px - (ax + abx * t), pz - (az + abz * t));
 }
 
+function polygonArea(poly: [number, number][]): number {
+  let sum = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const [x1, z1] = poly[i];
+    const [x2, z2] = poly[(i + 1) % poly.length];
+    sum += x1 * z2 - x2 * z1;
+  }
+  return Math.abs(sum) * 0.5;
+}
+
+function pointInPolygon(x: number, z: number, poly: [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, zi] = poly[i];
+    const [xj, zj] = poly[j];
+    const hit = zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi + 1e-12) + xi;
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
+
 export class MapData {
   public readonly raw: SumikawaMapData;
   public readonly bounds: MapBounds;
@@ -40,6 +71,9 @@ export class MapData {
   private readonly namedPoints: NamedPoint[] = [];
   private readonly namedRoadSegments: { ax: number; az: number; bx: number; bz: number; name: string }[] = [];
   private readonly roadBBoxes: RoadBBox[] = [];
+  private readonly roadGrid = new Map<string, RoadBBox[]>();
+  private readonly buildingGrid = new Map<string, BuildingBBox[]>();
+  private readonly intersectionGrid = new Map<string, { x: number; z: number }[]>();
 
   constructor(raw: SumikawaMapData) {
     this.raw = raw;
@@ -227,7 +261,17 @@ export class MapData {
   private normalizeRoadsAndNodes(raw: SumikawaMapData): void {
     const stationX = raw.stationPos.x;
     const stationZ = raw.stationPos.z;
-    const bBoxes = raw.buildings
+
+    // 1. 面積38m²未満の物置・極小倉庫など（無名・非ブランド）を除外し、現実の家屋数へ近づける
+    raw.buildings = raw.buildings.filter((b) => {
+      if (b.polygon.length < 3) return false;
+      if (b.category === 'house' && !b.name && !b.brand && polygonArea(b.polygon) < 38) {
+        return false;
+      }
+      return true;
+    });
+
+    const bBoxes: BuildingBBox[] = raw.buildings
       .filter((b) => {
         if (b.category === 'station' || b.polygon.length < 3) return false;
         const cx = b.polygon.reduce((s, p) => s + p[0], 0) / b.polygon.length;
@@ -334,6 +378,163 @@ export class MapData {
       }
       node.roadType = bestType;
     }
+
+    // 3. 道路・建物・交差点の空間グリッドを構築（木や施設が道路中央に出ないよう判定）
+    for (const rb of this.roadBBoxes) {
+      const pad = rb.road.width * 0.5 + 4;
+      const gx0 = Math.floor((rb.minX - pad) / SPATIAL_CELL);
+      const gx1 = Math.floor((rb.maxX + pad) / SPATIAL_CELL);
+      const gz0 = Math.floor((rb.minZ - pad) / SPATIAL_CELL);
+      const gz1 = Math.floor((rb.maxZ + pad) / SPATIAL_CELL);
+      for (let gx = gx0; gx <= gx1; gx++) {
+        for (let gz = gz0; gz <= gz1; gz++) {
+          const key = `${gx},${gz}`;
+          let arr = this.roadGrid.get(key);
+          if (!arr) {
+            arr = [];
+            this.roadGrid.set(key, arr);
+          }
+          arr.push(rb);
+        }
+      }
+    }
+
+    // 道路車線と完全に重なる無名家屋があれば除外してから建物グリッドに登録
+    raw.buildings = raw.buildings.filter((b) => {
+      if (b.category === 'station' || b.name || b.brand) return true;
+      const cx = b.polygon.reduce((s, p) => s + p[0], 0) / b.polygon.length;
+      const cz = b.polygon.reduce((s, p) => s + p[1], 0) / b.polygon.length;
+      return !this.isPointOnCarriageway(cx, cz, -0.4);
+    });
+
+    for (const b of raw.buildings) {
+      if (b.polygon.length < 3) continue;
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const [px, pz] of b.polygon) {
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (pz < minZ) minZ = pz;
+        if (pz > maxZ) maxZ = pz;
+      }
+      const bb: BuildingBBox = { poly: b.polygon, minX, maxX, minZ, maxZ };
+      const gx0 = Math.floor((minX - 4) / SPATIAL_CELL);
+      const gx1 = Math.floor((maxX + 4) / SPATIAL_CELL);
+      const gz0 = Math.floor((minZ - 4) / SPATIAL_CELL);
+      const gz1 = Math.floor((maxZ + 4) / SPATIAL_CELL);
+      for (let gx = gx0; gx <= gx1; gx++) {
+        for (let gz = gz0; gz <= gz1; gz++) {
+          const key = `${gx},${gz}`;
+          let arr = this.buildingGrid.get(key);
+          if (!arr) {
+            arr = [];
+            this.buildingGrid.set(key, arr);
+          }
+          arr.push(bb);
+        }
+      }
+    }
+
+    for (const node of raw.navNodes) {
+      if (node.neighbors.length < 3) continue;
+      const key = `${Math.floor(node.x / SPATIAL_CELL)},${Math.floor(node.z / SPATIAL_CELL)}`;
+      let arr = this.intersectionGrid.get(key);
+      if (!arr) {
+        arr = [];
+        this.intersectionGrid.set(key, arr);
+      }
+      arr.push({ x: node.x, z: node.z });
+    }
+  }
+
+  private checkRoadOverlap(x: number, z: number, extraMargin: number, includeSidewalk: boolean): boolean {
+    const gx = Math.floor(x / SPATIAL_CELL);
+    const gz = Math.floor(z / SPATIAL_CELL);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.roadGrid.get(`${gx + dx},${gz + dz}`);
+        if (!list) continue;
+        for (const rb of list) {
+          const swPad =
+            includeSidewalk && (rb.road.type === 'primary' || rb.road.type === 'secondary') ? 2.2 : 0;
+          const half = rb.road.width * 0.5 + swPad + extraMargin;
+          if (half <= 0) continue;
+          if (x < rb.minX - half || x > rb.maxX + half || z < rb.minZ - half || z > rb.maxZ + half) {
+            continue;
+          }
+          const pts = rb.road.points;
+          for (let i = 0; i < pts.length - 1; i++) {
+            if (pointToSegDist(x, z, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) <= half) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 歩道を含めた全道路領域上にあるかを判定（街路樹・公園物などの路上配置防止用）。
+   */
+  public isPointOnAnyRoad(x: number, z: number, extraMargin = 0): boolean {
+    return this.checkRoadOverlap(x, z, extraMargin, true);
+  }
+
+  /**
+   * 車道本体上にあるかを判定（歩道上・路肩に置く街灯・自販機・隠れ場所の車道飛び出し防止用）。
+   */
+  public isPointOnCarriageway(x: number, z: number, extraMargin = 0): boolean {
+    return this.checkRoadOverlap(x, z, extraMargin, false);
+  }
+
+  public isPointInAnyBuilding(x: number, z: number, extraMargin = 0): boolean {
+    const gx = Math.floor(x / SPATIAL_CELL);
+    const gz = Math.floor(z / SPATIAL_CELL);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.buildingGrid.get(`${gx + dx},${gz + dz}`);
+        if (!list) continue;
+        for (const bb of list) {
+          if (
+            x < bb.minX - extraMargin ||
+            x > bb.maxX + extraMargin ||
+            z < bb.minZ - extraMargin ||
+            z > bb.maxZ + extraMargin
+          ) {
+            continue;
+          }
+          if (pointInPolygon(x, z, bb.poly)) return true;
+          if (extraMargin > 0) {
+            for (let i = 0; i < bb.poly.length; i++) {
+              const [ax, az] = bb.poly[i];
+              const [bx, bz] = bb.poly[(i + 1) % bb.poly.length];
+              if (pointToSegDist(x, z, ax, az, bx, bz) <= extraMargin) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  public isNearAnyIntersection(x: number, z: number, radius = 9): boolean {
+    const gx = Math.floor(x / SPATIAL_CELL);
+    const gz = Math.floor(z / SPATIAL_CELL);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.intersectionGrid.get(`${gx + dx},${gz + dz}`);
+        if (!list) continue;
+        for (const pt of list) {
+          if (Math.hypot(pt.x - x, pt.z - z) <= radius) return true;
+        }
+      }
+    }
+    return false;
   }
 
   public getSpawnCandidates(minDist = 320, maxDist = 920, area: SpawnArea = 'random'): NavNode[] {

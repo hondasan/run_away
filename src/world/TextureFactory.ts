@@ -58,8 +58,8 @@ export class TextureFactory {
             const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
             heightData[i] = lum;
 
-            // ガラス窓（点灯域または暗ガラス）は滑らか、外壁材はマット
-            const isWarmLit = (r > 145 && g > 100 && r - b > 28) || (r > 175 && g > 175 && b > 170 && lum > 0.72);
+            // ガラス窓（強い暖色点灯域または暗ガラス）のみ滑らか／発光にし、外壁サイディングの色味を誤発光させない
+            const isWarmLit = r > 188 && g > 135 && r - b > 48 && lum > 0.56;
             const isDarkGlass = lum < 0.24 && b >= r * 0.88;
             const rough = isWarmLit || isDarkGlass ? 28 : Math.round(175 + lum * 52);
             rImg.data[p] = rough;
