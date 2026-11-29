@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { CollisionSystem } from '../physics/CollisionSystem';
 import type { MapData } from './MapData';
 import type { TextureFactory } from './TextureFactory';
@@ -13,7 +14,8 @@ export function buildStationAndViaduct(
   scene: THREE.Scene,
   mapData: MapData,
   collision: CollisionSystem,
-  textures: TextureFactory
+  textures: TextureFactory,
+  sumikawaStationGltf?: GLTF | null
 ): StationController {
   const goal = mapData.getGoalPosition();
   const goalPosition = new THREE.Vector3(goal.x, goal.y, goal.z);
@@ -144,31 +146,20 @@ export function buildStationAndViaduct(
     color: 0x3b414a,
     roughness: 0.45,
   });
-  const floor = new THREE.Mesh(new THREE.BoxGeometry(16, 0.35, 16), floorMat);
-  floor.position.y = 0.15;
-  floor.receiveShadow = true;
-  stationGroup.add(floor);
-
-  // 駅コンコース上部の庇・照明天井
-  const canopyMat = new THREE.MeshStandardMaterial({
-    color: 0x26323d,
-    roughness: 0.5,
+  const gateMat = new THREE.MeshStandardMaterial({
+    color: 0xc2cbd6,
+    metalness: 0.5,
+    roughness: 0.35,
   });
-  const canopy = new THREE.Mesh(new THREE.BoxGeometry(16.5, 0.5, 16.5), canopyMat);
-  canopy.position.y = 4.6;
-  stationGroup.add(canopy);
 
-  // 4隅の太い支柱（中央は開放してどこからでも駆け込めるようにする）
+  // 4隅の太い支柱のコライダー（中央は開放してどこからでも駆け込めるようにする）
   const colOffsets: [number, number][] = [
-    [-7.2, -7.2],
-    [7.2, -7.2],
-    [-7.2, 7.2],
-    [7.2, 7.2],
+    [-7.7, -7.7],
+    [7.7, -7.7],
+    [-7.7, 7.7],
+    [7.7, 7.7],
   ];
   for (const [cx, cz] of colOffsets) {
-    const col = new THREE.Mesh(new THREE.BoxGeometry(0.9, 4.6, 0.9), pierMat);
-    col.position.set(cx, 2.3, cz);
-    stationGroup.add(col);
     collision.addBoxCollider({
       minX: goal.x + cx - 0.55,
       maxX: goal.x + cx + 0.55,
@@ -177,43 +168,114 @@ export function buildStationAndViaduct(
     });
   }
 
-  // 自動改札機シルエット（中央奥の演出）
-  const gateMat = new THREE.MeshStandardMaterial({
-    color: 0xc2cbd6,
-    metalness: 0.5,
-    roughness: 0.35,
-  });
-  const gateLedMat = new THREE.MeshBasicMaterial({ color: 0x27e87a });
-  for (let gx = -3.0; gx <= 3.0; gx += 1.5) {
-    const gate = new THREE.Mesh(new THREE.BoxGeometry(0.32, 1.05, 1.6), gateMat);
-    gate.position.set(gx, 0.7, 0);
-    stationGroup.add(gate);
-    const led = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.14, 0.25), gateLedMat);
-    led.position.set(gx, 1.24, 0);
-    stationGroup.add(led);
+  if (sumikawaStationGltf) {
+    const model = sumikawaStationGltf.scene.clone(true);
+    model.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const m = child as THREE.Mesh;
+        m.receiveShadow = true;
+        if (!m.name.includes('Glass')) m.castShadow = true;
+      }
+    });
+    stationGroup.add(model);
+  } else {
+    const floor = new THREE.Mesh(new THREE.BoxGeometry(16, 0.35, 16), floorMat);
+    floor.position.y = 0.15;
+    floor.receiveShadow = true;
+    stationGroup.add(floor);
+
+    const canopyMat = new THREE.MeshStandardMaterial({
+      color: 0x26323d,
+      roughness: 0.5,
+    });
+    const canopy = new THREE.Mesh(new THREE.BoxGeometry(16.5, 0.5, 16.5), canopyMat);
+    canopy.position.y = 4.6;
+    stationGroup.add(canopy);
+
+    for (const [cx, cz] of colOffsets) {
+      const col = new THREE.Mesh(new THREE.BoxGeometry(0.9, 4.6, 0.9), pierMat);
+      col.position.set(cx, 2.3, cz);
+      stationGroup.add(col);
+    }
+
+    const gateLedMat = new THREE.MeshBasicMaterial({ color: 0x27e87a });
+    for (let gx = -3.0; gx <= 3.0; gx += 1.5) {
+      const gate = new THREE.Mesh(new THREE.BoxGeometry(0.32, 1.05, 1.6), gateMat);
+      gate.position.set(gx, 0.7, 0);
+      stationGroup.add(gate);
+      const led = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.14, 0.25), gateLedMat);
+      led.position.set(gx, 1.24, 0);
+      stationGroup.add(led);
+    }
+
+    const tactileMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.6 });
+    for (const tz of [-4.2, 4.2]) {
+      const strip = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.04, 0.42), tactileMat);
+      strip.position.set(0, 0.34, tz);
+      stationGroup.add(strip);
+    }
+    const centerGuide = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.04, 8.4), tactileMat);
+    centerGuide.position.set(-1.5, 0.34, 0);
+    stationGroup.add(centerGuide);
+
+    const ticketBodyMat = new THREE.MeshStandardMaterial({ color: 0x2b3646, metalness: 0.45, roughness: 0.4 });
+    const ticketScreenMat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc });
+    for (let i = 0; i < 3; i++) {
+      const tm = new THREE.Mesh(new THREE.BoxGeometry(0.65, 1.65, 0.95), ticketBodyMat);
+      tm.position.set(-6.4, 1.05, -2.4 + i * 1.15);
+      const scr = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.45, 0.65), ticketScreenMat);
+      scr.position.set(-6.05, 1.28, -2.4 + i * 1.15);
+      stationGroup.add(tm, scr);
+    }
+
+    // 澄川駅前バス乗り場・屋根付き待合シェルター（駅東側広場）
+    const shelterX = goal.x + 11.2;
+    const shelterZ = goal.z + 4.8;
+    const shelterGroundY = mapData.getElevation(shelterX, shelterZ);
+    const busShelter = new THREE.Group();
+    busShelter.position.set(shelterX, shelterGroundY, shelterZ);
+    const shelterSteelMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.5, roughness: 0.45 });
+    const shelterGlassMat = new THREE.MeshStandardMaterial({
+      color: 0x93c5fd,
+      transparent: true,
+      opacity: 0.35,
+      roughness: 0.2,
+    });
+    const shelterRoof = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.18, 5.2), roofShellMat);
+    shelterRoof.position.set(0, 2.55, 0);
+    const backPanel = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.3, 4.8), shelterGlassMat);
+    backPanel.position.set(-0.95, 1.25, 0);
+    const bench = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.48, 3.6), gateMat);
+    bench.position.set(-0.45, 0.28, 0);
+    for (const pz of [-2.2, 2.2]) {
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.55, 0.14), shelterSteelMat);
+      post.position.set(-0.95, 1.28, pz);
+      busShelter.add(post);
+    }
+    busShelter.add(shelterRoof, backPanel, bench);
+    scene.add(busShelter);
   }
 
-  // 黄色い点字ブロック（入口〜改札誘導ライン）
-  const tactileMat = new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.6 });
-  for (const tz of [-4.2, 4.2]) {
-    const strip = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.04, 0.42), tactileMat);
-    strip.position.set(0, 0.34, tz);
-    stationGroup.add(strip);
-  }
-  const centerGuide = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.04, 8.4), tactileMat);
-  centerGuide.position.set(-1.5, 0.34, 0);
-  stationGroup.add(centerGuide);
+  // 東側ロータリー バス停標識（CanvasTexture で時刻・事業者名入り）
+  const busStopGroundY = mapData.getElevation(goal.x + 11.95, goal.z + 7.55);
+  const busTex = textures.getBusStopSignTexture('澄川駅前', 'jotetsu');
+  const busPoleMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.5, roughness: 0.45 });
+  const busPole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 2.4, 8), busPoleMat);
+  busPole.position.set(goal.x + 11.95, busStopGroundY + 1.2, goal.z + 7.55);
+  const busHead = new THREE.Mesh(
+    new THREE.BoxGeometry(0.66, 0.66, 0.08),
+    new THREE.MeshStandardMaterial({
+      map: busTex,
+      emissiveMap: busTex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: 0.65,
+    })
+  );
+  busHead.rotation.y = Math.PI / 2;
+  busHead.position.set(goal.x + 11.95, busStopGroundY + 2.35, goal.z + 7.55);
+  scene.add(busPole, busHead);
 
-  // 自動券売機＆南北線路線図パネル（西側エッジ沿い）
-  const ticketBodyMat = new THREE.MeshStandardMaterial({ color: 0x2b3646, metalness: 0.45, roughness: 0.4 });
-  const ticketScreenMat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc });
-  for (let i = 0; i < 3; i++) {
-    const tm = new THREE.Mesh(new THREE.BoxGeometry(0.65, 1.65, 0.95), ticketBodyMat);
-    tm.position.set(-6.4, 1.05, -2.4 + i * 1.15);
-    const scr = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.45, 0.65), ticketScreenMat);
-    scr.position.set(-6.05, 1.28, -2.4 + i * 1.15);
-    stationGroup.add(tm, scr);
-  }
+  // 南北線路線図パネル（西側エッジ沿い）
   const routeTex = textures.getStationRouteMapTexture();
   const routeBoard = new THREE.Mesh(
     new THREE.BoxGeometry(0.08, 1.15, 3.3),
@@ -230,9 +292,9 @@ export function buildStationAndViaduct(
 
   // 北口 / 南口 / 西口 出口案内サイン
   const exitConfigs: [string, number, number, number, number][] = [
-    ['澄川駅 北口', 0, 3.65, -7.8, Math.PI],
-    ['澄川駅 南口', 0, 3.65, 7.8, 0],
-    ['澄川駅 西口', -7.8, 3.65, 2.8, -Math.PI / 2],
+    ['澄川駅 北口', 0, 3.75, -8.35, Math.PI],
+    ['澄川駅 南口', 0, 3.75, 8.35, 0],
+    ['澄川駅 西口', -8.35, 3.75, 2.8, -Math.PI / 2],
   ];
   for (const [label, ex, ey, ez, rotY] of exitConfigs) {
     const exitTex = textures.getStationExitSignTexture(label);
@@ -251,61 +313,20 @@ export function buildStationAndViaduct(
     stationGroup.add(exMesh);
   }
 
-  // 澄川駅前バス乗り場・屋根付き待合シェルター（駅東側広場）
-  const shelterX = goal.x + 11.2;
-  const shelterZ = goal.z + 4.8;
-  const shelterGroundY = mapData.getElevation(shelterX, shelterZ);
-  const busShelter = new THREE.Group();
-  busShelter.position.set(shelterX, shelterGroundY, shelterZ);
-  const shelterSteelMat = new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.5, roughness: 0.45 });
-  const shelterGlassMat = new THREE.MeshStandardMaterial({
-    color: 0x93c5fd,
-    transparent: true,
-    opacity: 0.35,
-    roughness: 0.2,
-  });
-  const shelterRoof = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.18, 5.2), roofShellMat);
-  shelterRoof.position.set(0, 2.55, 0);
-  const backPanel = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.3, 4.8), shelterGlassMat);
-  backPanel.position.set(-0.95, 1.25, 0);
-  const bench = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.48, 3.6), gateMat);
-  bench.position.set(-0.45, 0.28, 0);
-  for (const pz of [-2.2, 2.2]) {
-    const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.55, 0.14), shelterSteelMat);
-    post.position.set(-0.95, 1.28, pz);
-    busShelter.add(post);
-  }
-  const busTex = textures.getBusStopSignTexture('澄川駅前', 'jotetsu');
-  const busPole = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 2.4, 8), shelterSteelMat);
-  busPole.position.set(0.75, 1.2, 2.75);
-  const busHead = new THREE.Mesh(
-    new THREE.BoxGeometry(0.66, 0.66, 0.08),
-    new THREE.MeshStandardMaterial({
-      map: busTex,
-      emissiveMap: busTex,
-      emissive: new THREE.Color(0xffffff),
-      emissiveIntensity: 0.65,
-    })
-  );
-  busHead.rotation.y = Math.PI / 2;
-  busHead.position.set(0.75, 2.35, 2.75);
-  busShelter.add(shelterRoof, backPanel, bench, busPole, busHead);
-  scene.add(busShelter);
-
   // 駅東西南北の 4 面に「N 澄川駅」電照看板を掲げ、どの方向から逃げても見えるようにする
   const signTex = textures.getStationSignTexture();
   const signMat = new THREE.MeshStandardMaterial({
     map: signTex,
     emissiveMap: signTex,
     emissive: new THREE.Color(0xffffff),
-    emissiveIntensity: 1.1,
+    emissiveIntensity: 1.15,
     roughness: 0.25,
   });
   const signPlacements: [number, number, number, number][] = [
-    [0, 5.1, -8.35, Math.PI],
-    [0, 5.1, 8.35, 0],
-    [-8.35, 5.1, 0, -Math.PI / 2],
-    [8.35, 5.1, 0, Math.PI / 2],
+    [0, 5.25, -8.85, Math.PI],
+    [0, 5.25, 8.85, 0],
+    [-8.85, 5.25, 0, -Math.PI / 2],
+    [8.85, 5.25, 0, Math.PI / 2],
   ];
   for (const [sx, sy, sz, rotY] of signPlacements) {
     const sign = new THREE.Mesh(new THREE.BoxGeometry(6.8, 2.0, 0.28), signMat);
@@ -316,21 +337,21 @@ export function buildStationAndViaduct(
 
   // 高架上に大きく光る地下鉄「N」ランドマークタワーサイン（雪霧の中で微かに方角の手がかりになる）
   const beaconPole = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 6, 8), pierMat);
-  beaconPole.position.set(0, 12.0, 0);
+  beaconPole.position.set(0, 12.6, 0);
   stationGroup.add(beaconPole);
   const beaconBox = new THREE.Mesh(
     new THREE.BoxGeometry(3.2, 3.2, 3.2),
     new THREE.MeshBasicMaterial({ color: 0x20a85a })
   );
-  beaconBox.position.set(0, 14.8, 0);
+  beaconBox.position.set(0, 15.6, 0);
   stationGroup.add(beaconBox);
 
-  // 駅の暖かい室内光（コンコース照明）
-  const stationLight = new THREE.PointLight(0xeef7ff, 55, 45, 1.4);
-  stationLight.position.set(0, 4.2, 0);
+  // 駅の暖かい室内光（コンコース照明＆ロータリー照明）
+  const stationLight = new THREE.PointLight(0xeef7ff, 68, 48, 1.4);
+  stationLight.position.set(0, 4.3, 0);
   stationGroup.add(stationLight);
 
-  const warmEntryLight = new THREE.PointLight(0x8ff5b8, 28, 36, 1.5);
+  const warmEntryLight = new THREE.PointLight(0x8ff5b8, 32, 38, 1.5);
   warmEntryLight.position.set(0, 5.5, 0);
   stationGroup.add(warmEntryLight);
 
@@ -343,7 +364,7 @@ export function buildStationAndViaduct(
 
   return {
     goalPosition,
-    goalRadius: 6.2,
+    goalRadius: 7.0,
     update(dt: number, onTrainPass?: (distRatio: number) => void) {
       if (viaductSegments.length === 0) {
         trainLightGroup.visible = false;

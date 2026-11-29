@@ -192,12 +192,14 @@ export interface GameSettings {
   masterVolume: number;
   mouseSensitivity: number;
   quality: 'high' | 'medium';
+  cameraShake: 'mild' | 'off';
 }
 
 export const DEFAULT_GAME_SETTINGS: GameSettings = {
   masterVolume: 0.85,
   mouseSensitivity: 1.0,
   quality: 'high',
+  cameraShake: 'mild',
 };
 
 export interface BestRecord {
@@ -219,6 +221,7 @@ export function loadGameSettings(): GameSettings {
       mouseSensitivity:
         typeof parsed.mouseSensitivity === 'number' ? Math.max(0.4, Math.min(2.2, parsed.mouseSensitivity)) : 1.0,
       quality: parsed.quality === 'medium' ? 'medium' : 'high',
+      cameraShake: parsed.cameraShake === 'off' ? 'off' : 'mild',
     };
   } catch {
     return { ...DEFAULT_GAME_SETTINGS };

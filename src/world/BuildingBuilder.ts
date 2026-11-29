@@ -58,6 +58,15 @@ const SCHOOL_PALETTE = [0xf5f2ea, 0xece8de];
 
 type RenderCategory = Exclude<BuildingCategory, 'station' | 'gas_station'>;
 
+const VARIANT_COUNT: Record<RenderCategory, number> = {
+  house: 3,
+  low_apt: 2,
+  apartments: 2,
+  commercial: 2,
+  public: 1,
+  school: 1,
+};
+
 export function buildBuildings(
   scene: THREE.Scene,
   mapData: MapData,
@@ -66,17 +75,24 @@ export function buildBuildings(
 ): void {
   const goal = mapData.getGoalPosition();
 
-  const wallBatches: Record<RenderCategory, THREE.BufferGeometry[]> = {
-    house: [],
-    low_apt: [],
-    apartments: [],
-    commercial: [],
-    public: [],
-    school: [],
+  const wallBatches = new Map<string, THREE.BufferGeometry[]>();
+  const pushWallGeo = (cat: RenderCategory, variant: number, geo: THREE.BufferGeometry) => {
+    const key = `${cat}:${variant}`;
+    let arr = wallBatches.get(key);
+    if (!arr) {
+      arr = [];
+      wallBatches.set(key, arr);
+    }
+    arr.push(geo);
   };
   const foundationGeos: THREE.BufferGeometry[] = [];
   const snowRoofGeos: THREE.BufferGeometry[] = [];
   const metalRoofGeos: THREE.BufferGeometry[] = [];
+  const storeFrameGeos: THREE.BufferGeometry[] = [];
+  const storeInteriorGeos: THREE.BufferGeometry[] = [];
+  const storeGlassGeos: THREE.BufferGeometry[] = [];
+  const storeCanopySnowGeos: THREE.BufferGeometry[] = [];
+  let heroShopCount = 0;
 
   const balconyMats: THREE.Matrix4[] = [];
   const porchMats: THREE.Matrix4[] = [];
@@ -143,14 +159,16 @@ export function buildBuildings(
       vRepeat = Math.max(1, Math.round(wallH / 6.2));
     }
 
+    const vCount = VARIANT_COUNT[cat];
+    const variantIdx = idx % vCount;
     const wallGeo = createWallGeometry(poly, bodyBottom, topY, cat === 'school' ? 12.0 : 8.2, vRepeat);
-    wallBatches[cat].push(normalizeGeoWithColor(wallGeo, color));
+    pushWallGeo(cat, variantIdx, normalizeGeoWithColor(wallGeo, color));
 
     if (b.roofType === 'gable' && cat === 'house' && b.height >= 4.5) {
       const gable = createGableRoofGeometries(poly, cx, cz, topY);
       metalRoofGeos.push(normalizeGeo(gable.trimGeo));
       snowRoofGeos.push(normalizeGeo(gable.snowGeo));
-      wallBatches.house.push(normalizeGeoWithColor(gable.gableWallGeo, color));
+      pushWallGeo('house', variantIdx, normalizeGeoWithColor(gable.gableWallGeo, color));
     } else {
       const roofShape = new THREE.Shape();
       poly.forEach(([px, pz], pIdx) => {
@@ -245,8 +263,22 @@ export function buildBuildings(
       }
     }
 
+    const isHiragishiShop = !b.brand && cat === 'commercial' && cx >= -185 && cx <= 25;
+    if ((b.brand || (isHiragishiShop && heroShopCount < 28)) && wallH >= 3.0) {
+      appendHeroStorefrontGeos(
+        poly,
+        maxGround,
+        mapData,
+        storeFrameGeos,
+        storeInteriorGeos,
+        storeGlassGeos,
+        storeCanopySnowGeos
+      );
+      heroShopCount++;
+    }
+
     if (b.brand) {
-      attachBuildingFasciaSign(scene, poly, topY, b.brand, textures);
+      attachBuildingFasciaSign(scene, poly, bodyBottom, topY, b.brand, textures);
     }
   }
 
@@ -267,12 +299,14 @@ export function buildBuildings(
     foundationGeos.forEach((g) => g.dispose());
   }
 
-  (['house', 'low_apt', 'apartments', 'commercial', 'public', 'school'] as const).forEach((cat) => {
-    const list = wallBatches[cat];
-    if (list.length === 0) return;
+  for (const [key, list] of wallBatches.entries()) {
+    if (list.length === 0) continue;
+    const [catStr, varStr] = key.split(':');
+    const cat = catStr as RenderCategory;
+    const variant = Number(varStr) || 0;
     const merged = mergeGeometries(list, false);
     if (merged) {
-      const pbr = textures.getBuildingPBR(cat);
+      const pbr = textures.getBuildingPBR(cat, variant);
       const mat = new THREE.MeshStandardMaterial({
         map: pbr.map,
         normalMap: pbr.normalMap,
@@ -281,10 +315,10 @@ export function buildBuildings(
         roughness: 1.0,
         emissiveMap: pbr.emissiveMap,
         emissive: new THREE.Color(0xffffff),
-        emissiveIntensity: cat === 'commercial' ? 1.15 : 0.88,
+        emissiveIntensity: cat === 'commercial' ? 1.2 : 0.92,
         vertexColors: true,
-        metalness: 0.08,
-        envMapIntensity: 1.2,
+        metalness: 0.1,
+        envMapIntensity: 1.45,
       });
       const mesh = new THREE.Mesh(merged, mat);
       mesh.castShadow = true;
@@ -292,7 +326,68 @@ export function buildBuildings(
       scene.add(mesh);
     }
     list.forEach((g) => g.dispose());
-  });
+  }
+
+  if (storeFrameGeos.length > 0) {
+    const mergedFrame = mergeGeometries(storeFrameGeos, false);
+    if (mergedFrame) {
+      scene.add(
+        new THREE.Mesh(
+          mergedFrame,
+          new THREE.MeshStandardMaterial({ color: 0x1e252e, metalness: 0.72, roughness: 0.36 })
+        )
+      );
+    }
+    storeFrameGeos.forEach((g) => g.dispose());
+  }
+  if (storeInteriorGeos.length > 0) {
+    const mergedInt = mergeGeometries(storeInteriorGeos, false);
+    if (mergedInt) {
+      scene.add(
+        new THREE.Mesh(
+          mergedInt,
+          new THREE.MeshStandardMaterial({
+            color: 0xffe4bd,
+            emissive: new THREE.Color(0xffcf88),
+            emissiveIntensity: 1.15,
+            roughness: 0.5,
+          })
+        )
+      );
+    }
+    storeInteriorGeos.forEach((g) => g.dispose());
+  }
+  if (storeGlassGeos.length > 0) {
+    const mergedGlass = mergeGeometries(storeGlassGeos, false);
+    if (mergedGlass) {
+      scene.add(
+        new THREE.Mesh(
+          mergedGlass,
+          new THREE.MeshStandardMaterial({
+            color: 0x99bdd6,
+            roughness: 0.08,
+            metalness: 0.28,
+            transparent: true,
+            opacity: 0.44,
+            envMapIntensity: 1.75,
+          })
+        )
+      );
+    }
+    storeGlassGeos.forEach((g) => g.dispose());
+  }
+  if (storeCanopySnowGeos.length > 0) {
+    const mergedSnow = mergeGeometries(storeCanopySnowGeos, false);
+    if (mergedSnow) {
+      scene.add(
+        new THREE.Mesh(
+          mergedSnow,
+          new THREE.MeshStandardMaterial({ color: 0xdbe7f6, roughness: 0.92 })
+        )
+      );
+    }
+    storeCanopySnowGeos.forEach((g) => g.dispose());
+  }
 
   if (metalRoofGeos.length > 0) {
     const mergedMetal = mergeGeometries(metalRoofGeos, false);
@@ -487,9 +582,73 @@ function createGableRoofGeometries(
   return { trimGeo, snowGeo, gableWallGeo };
 }
 
+function appendHeroStorefrontGeos(
+  poly: [number, number][],
+  baseY: number,
+  mapData: MapData,
+  frameGeos: THREE.BufferGeometry[],
+  interiorGeos: THREE.BufferGeometry[],
+  glassGeos: THREE.BufferGeometry[],
+  canopySnowGeos: THREE.BufferGeometry[]
+): void {
+  let bestEdge: { mx: number; mz: number; len: number; nx: number; nz: number } | null = null;
+  for (let i = 0; i < poly.length; i++) {
+    const [x1, z1] = poly[i];
+    const [x2, z2] = poly[(i + 1) % poly.length];
+    const len = Math.hypot(x2 - x1, z2 - z1);
+    if (len < 4.2) continue;
+    if (!bestEdge || len > bestEdge.len) {
+      const nx = (z2 - z1) / len;
+      const nz = -(x2 - x1) / len;
+      bestEdge = { mx: (x1 + x2) * 0.5, mz: (z1 + z2) * 0.5, len, nx, nz };
+    }
+  }
+  if (!bestEdge) return;
+
+  const frontY = Math.max(baseY, mapData.getElevation(bestEdge.mx, bestEdge.mz));
+  const yaw = Math.atan2(bestEdge.nx, bestEdge.nz);
+  const w = Math.min(bestEdge.len * 0.76, 8.6);
+  const mat4 = new THREE.Matrix4();
+  const quat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+  const scaleOne = new THREE.Vector3(1, 1, 1);
+
+  const pushBox = (
+    target: THREE.BufferGeometry[],
+    bw: number,
+    bh: number,
+    bd: number,
+    lx: number,
+    ly: number,
+    lz: number
+  ) => {
+    const g = new THREE.BoxGeometry(bw, bh, bd);
+    const wx = bestEdge.mx + Math.cos(yaw) * lx + Math.sin(yaw) * lz;
+    const wz = bestEdge.mz - Math.sin(yaw) * lx + Math.cos(yaw) * lz;
+    mat4.compose(new THREE.Vector3(wx, frontY + ly, wz), quat, scaleOne);
+    g.applyMatrix4(mat4);
+    target.push(normalizeGeo(g));
+  };
+
+  // 奥側の暖かい店内照明＋商品棚シルエット風バックボード
+  pushBox(interiorGeos, w - 0.36, 2.35, 0.08, 0, 1.48, 0.08);
+  // 外側ショーウィンドウガラス
+  pushBox(glassGeos, w - 0.24, 2.42, 0.05, 0, 1.48, 0.16);
+  // アルミサッシ上下枠＆左右柱＆自動ドア枠
+  pushBox(frameGeos, w, 0.18, 0.22, 0, 0.18, 0.16);
+  pushBox(frameGeos, w, 0.16, 0.24, 0, 2.74, 0.16);
+  pushBox(frameGeos, 0.12, 2.65, 0.22, -w * 0.48, 1.45, 0.16);
+  pushBox(frameGeos, 0.12, 2.65, 0.22, w * 0.48, 1.45, 0.16);
+  pushBox(frameGeos, 0.1, 2.65, 0.22, -0.78, 1.45, 0.17);
+  pushBox(frameGeos, 0.1, 2.65, 0.22, 0.78, 1.45, 0.17);
+  // 庇（ひさし）本体＋庇上の積雪
+  pushBox(frameGeos, w + 0.3, 0.16, 1.15, 0, 2.9, 0.58);
+  pushBox(canopySnowGeos, w + 0.22, 0.12, 1.05, 0, 3.04, 0.56);
+}
+
 function attachBuildingFasciaSign(
   scene: THREE.Scene,
   poly: [number, number][],
+  bodyBottom: number,
   topY: number,
   brand: string,
   textures: TextureFactory
@@ -513,6 +672,7 @@ function attachBuildingFasciaSign(
     roughness: 0.28,
   });
 
+  const signY = Math.min(topY - 0.7, bodyBottom + 3.45);
   for (const edge of edges.slice(0, 2)) {
     const mx = (edge.ax + edge.bx) * 0.5;
     const mz = (edge.az + edge.bz) * 0.5;
@@ -522,12 +682,8 @@ function attachBuildingFasciaSign(
 
     const signW = Math.min(edge.len * 0.84, 9.5);
     const board = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.1, signW), mat);
-    board.position.set(mx + nx * 0.22, Math.min(topY - 0.7, mapYFloorCap(topY)), mz + nz * 0.22);
+    board.position.set(mx + nx * 0.22, signY, mz + nz * 0.22);
     board.rotation.y = yaw;
     scene.add(board);
   }
-}
-
-function mapYFloorCap(topY: number): number {
-  return topY - 0.7;
 }

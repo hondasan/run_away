@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "fetch-map": "node scripts/fetch-sumikawa-data.mjs",
-    "build-models": "/Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_chaser.py && /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_player.py && /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_building_parts.py && /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_eerie_npcs.py && /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_traffic_signal.py",
+    "build-models": "/Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_chaser.py && /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_player.py && /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_building_parts.py && /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_eerie_npcs.py && /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_traffic_signal.py && /Applications/Blender.app/Contents/MacOS/Blender --background --python scripts/blender/build_sumikawa_station.py",
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",

@@ -68,6 +68,7 @@ export class PlayerController {
   private shakeTimer = 0;
   private shakeDuration = 0.001;
   private shakeIntensity = 0;
+  private cameraShakeEnabled = true;
   private virtualMoveX = 0;
   private virtualMoveY = 0;
   private touchSprintActive = false;
@@ -91,7 +92,7 @@ export class PlayerController {
     this.camera.rotation.order = 'YXZ';
 
     // 懐中電灯（SpotLight + 柔らかなボリューメトリック光錐）
-    this.spotLight = new THREE.SpotLight(0xfff4de, 52, 66, Math.PI / 5.0, 0.58, 1.7);
+    this.spotLight = new THREE.SpotLight(0xfff4de, 44, 68, Math.PI / 5.0, 0.62, 1.85);
     this.spotLight.castShadow = true;
     this.spotLight.shadow.mapSize.set(1024, 1024);
     this.spotLight.shadow.camera.near = 0.4;
@@ -351,7 +352,16 @@ export class PlayerController {
     this.spotLight.map = tex;
   }
 
+  public setCameraShakeEnabled(enabled: boolean): void {
+    this.cameraShakeEnabled = enabled;
+    if (!enabled) {
+      this.shakeTimer = 0;
+      this.shakeIntensity = 0;
+    }
+  }
+
   public triggerCameraShake(intensity: number, duration: number): void {
+    if (!this.cameraShakeEnabled) return;
     this.shakeIntensity = Math.max(this.shakeIntensity, intensity);
     this.shakeDuration = Math.max(0.05, duration);
     this.shakeTimer = Math.max(this.shakeTimer, duration);
@@ -562,17 +572,19 @@ export class PlayerController {
     } else if (this.viewMode === 'fps') {
       this.playerGroup.visible = false;
       const eyeH = this.isCrouching ? 1.02 : 1.65;
-      const bobY = this.speed > 0.5 ? Math.sin(this.bobPhase * 2) * (this.isSprinting ? 0.055 : 0.03) : Math.sin(this.idleBreathTime * 1.8) * 0.006;
-      const shakeDecay = this.shakeTimer > 0 ? (this.shakeTimer / this.shakeDuration) * this.shakeIntensity : 0;
+      const bobAmp = this.cameraShakeEnabled ? (this.isSprinting ? 0.026 : 0.015) : 0;
+      const bobY = this.speed > 0.5 ? Math.sin(this.bobPhase * 2) * bobAmp : 0;
+      const shakeDecay =
+        this.cameraShakeEnabled && this.shakeTimer > 0
+          ? (this.shakeTimer / this.shakeDuration) * this.shakeIntensity
+          : 0;
       const shakeX = shakeDecay > 0 ? (Math.random() - 0.5) * shakeDecay : 0;
       const shakeY = shakeDecay > 0 ? (Math.random() - 0.5) * shakeDecay : 0;
-      const strideRoll = this.speed > 0.5 ? Math.sin(this.bobPhase) * (this.isSprinting ? 0.015 : 0.005) : 0;
       this.camera.position.set(this.x + shakeX, this.y + eyeH + bobY + shakeY, this.z);
-      this.camera.rotation.set(this.pitch, this.yaw, strideRoll);
+      this.camera.rotation.set(this.pitch, this.yaw, 0);
 
-      const targetFov = this.isSprinting ? 78 : 71;
-      if (Math.abs(this.camera.fov - targetFov) > 0.1) {
-        this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 8);
+      if (Math.abs(this.camera.fov - 71) > 0.1) {
+        this.camera.fov = 71;
         this.camera.updateProjectionMatrix();
       }
     } else {
@@ -658,9 +670,9 @@ export class PlayerController {
       bMat.opacity = 0;
     }
 
-    let lightIntensity = this.flashlightOn && !this.hidingSpot ? 52 : 0;
+    let lightIntensity = this.flashlightOn && !this.hidingSpot ? 44 : 0;
     if (this.flashBurstTimer > 0 && !this.hidingSpot) {
-      lightIntensity = Math.max(lightIntensity, 52 + (this.flashBurstTimer / 0.42) * 165);
+      lightIntensity = Math.max(lightIntensity, 44 + (this.flashBurstTimer / 0.42) * 145);
     }
     if (lightIntensity > 0 && flickerOnNear && nearestChaserDist < 22) {
       this.flickerTimer += dt * 32;

@@ -270,6 +270,13 @@ export class HudAndScreens {
               <button id="set-qual-med" class="count-btn ${this.settings.quality === 'medium' ? 'active' : ''}">標準（軽量）</button>
             </div>
           </div>
+          <div class="setting-row">
+            <span>カメラ揺れ（酔い防止）</span>
+            <div class="qual-btns">
+              <button id="set-shake-mild" class="count-btn ${this.settings.cameraShake === 'mild' ? 'active' : ''}">弱（標準）</button>
+              <button id="set-shake-off" class="count-btn ${this.settings.cameraShake === 'off' ? 'active' : ''}">OFF（固定）</button>
+            </div>
+          </div>
           <button id="close-settings-btn" class="primary-btn" style="margin-top: 16px;">閉じる</button>
         </div>
       </div>
@@ -418,6 +425,21 @@ export class HudAndScreens {
       this.settings.quality = 'medium';
       qualMedBtn.classList.add('active');
       qualHighBtn.classList.remove('active');
+      emitSettings();
+    });
+
+    const shakeMildBtn = this.root.querySelector('#set-shake-mild')!;
+    const shakeOffBtn = this.root.querySelector('#set-shake-off')!;
+    shakeMildBtn.addEventListener('click', () => {
+      this.settings.cameraShake = 'mild';
+      shakeMildBtn.classList.add('active');
+      shakeOffBtn.classList.remove('active');
+      emitSettings();
+    });
+    shakeOffBtn.addEventListener('click', () => {
+      this.settings.cameraShake = 'off';
+      shakeOffBtn.classList.add('active');
+      shakeMildBtn.classList.remove('active');
       emitSettings();
     });
 
@@ -910,7 +932,7 @@ export class HudAndScreens {
       const goal = this.mapDataRef.getGoalPosition();
       const stationBearing = Math.atan2(goal.x - playerX, -(goal.z - playerZ));
       const relStation = normAngle(stationBearing - heading);
-      const clampedPct = Math.max(4, Math.min(96, 50 + (relStation / fovHalf) * 50));
+      const clampedPct = Math.max(12, Math.min(88, 50 + (relStation / fovHalf) * 50));
       items.push(
         `<span class="compass-station" style="left:${clampedPct.toFixed(1)}%">[N]澄川駅</span>`
       );

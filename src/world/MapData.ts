@@ -6,6 +6,30 @@ interface NamedPoint {
   name: string;
 }
 
+interface RoadBBox {
+  road: SumikawaMapData['roads'][number];
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+const ROAD_PRIORITY: Record<NavNode['roadType'], number> = {
+  footway: 0,
+  residential: 1,
+  tertiary: 2,
+  secondary: 3,
+  primary: 4,
+};
+
+function pointToSegDist(px: number, pz: number, ax: number, az: number, bx: number, bz: number): number {
+  const abx = bx - ax;
+  const abz = bz - az;
+  const lenSq = abx * abx + abz * abz;
+  const t = lenSq > 1e-6 ? Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / lenSq)) : 0;
+  return Math.hypot(px - (ax + abx * t), pz - (az + abz * t));
+}
+
 export class MapData {
   public readonly raw: SumikawaMapData;
   public readonly bounds: MapBounds;
@@ -15,6 +39,7 @@ export class MapData {
   private readonly goalPos: { x: number; y: number; z: number };
   private readonly namedPoints: NamedPoint[] = [];
   private readonly namedRoadSegments: { ax: number; az: number; bx: number; bz: number; name: string }[] = [];
+  private readonly roadBBoxes: RoadBBox[] = [];
 
   constructor(raw: SumikawaMapData) {
     this.raw = raw;
@@ -22,6 +47,8 @@ export class MapData {
     this.gridZ = raw.elevation.gridZ;
     this.bounds = raw.elevation.bounds;
     this.heights = raw.elevation.heights;
+
+    this.normalizeRoadsAndNodes(raw);
 
     const sx = raw.stationPos.x;
     const sz = raw.stationPos.z;
@@ -170,6 +197,143 @@ export class MapData {
 
   public getGoalPosition(): { x: number; y: number; z: number } {
     return this.goalPos;
+  }
+
+  public getRoadHalfWidthAt(x: number, z: number, fallbackType: NavNode['roadType'] = 'residential'): number {
+    let bestDist = 14;
+    let bestHalf = this.getDefaultHalfWidth(fallbackType);
+    for (const rb of this.roadBBoxes) {
+      if (x < rb.minX - 14 || x > rb.maxX + 14 || z < rb.minZ - 14 || z > rb.maxZ + 14) continue;
+      const pts = rb.road.points;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const d = pointToSegDist(x, z, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+        if (d < bestDist) {
+          bestDist = d;
+          bestHalf = rb.road.width * 0.5;
+        }
+      }
+    }
+    return bestHalf;
+  }
+
+  private getDefaultHalfWidth(type: NavNode['roadType']): number {
+    if (type === 'primary') return 8.0;
+    if (type === 'secondary') return 7.0;
+    if (type === 'tertiary') return 5.25;
+    if (type === 'footway') return 1.0;
+    return 3.6;
+  }
+
+  private normalizeRoadsAndNodes(raw: SumikawaMapData): void {
+    const stationX = raw.stationPos.x;
+    const stationZ = raw.stationPos.z;
+    const bBoxes = raw.buildings
+      .filter((b) => {
+        if (b.category === 'station' || b.polygon.length < 3) return false;
+        const cx = b.polygon.reduce((s, p) => s + p[0], 0) / b.polygon.length;
+        const cz = b.polygon.reduce((s, p) => s + p[1], 0) / b.polygon.length;
+        return Math.hypot(cx - stationX, cz - stationZ) >= 26;
+      })
+      .map((b) => {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minZ = Infinity;
+        let maxZ = -Infinity;
+        for (const [px, pz] of b.polygon) {
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (pz < minZ) minZ = pz;
+          if (pz > maxZ) maxZ = pz;
+        }
+        return { poly: b.polygon, minX, maxX, minZ, maxZ };
+      });
+
+    for (const road of raw.roads) {
+      if (road.points.length < 2) continue;
+
+      if (road.name?.includes('平岸')) {
+        road.type = 'primary';
+      } else if (road.name?.includes('福住')) {
+        road.type = 'secondary';
+      } else if (road.name?.includes('澄川') || road.type === 'tertiary') {
+        road.type = 'tertiary';
+      }
+
+      let targetW = 7.2;
+      let minW = 5.6;
+      if (road.type === 'primary') {
+        targetW = 16.0;
+        minW = 11.5;
+      } else if (road.type === 'secondary') {
+        targetW = 14.0;
+        minW = 10.0;
+      } else if (road.type === 'tertiary') {
+        targetW = 10.5;
+        minW = 8.2;
+      } else if (road.type === 'footway') {
+        targetW = 2.0;
+        minW = 2.0;
+      }
+
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const [px, pz] of road.points) {
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (pz < minZ) minZ = pz;
+        if (pz > maxZ) maxZ = pz;
+      }
+
+      let clampedW = targetW;
+      if (road.type !== 'footway') {
+        const searchPad = targetW * 0.5 + 2.0;
+        let minClearance = Infinity;
+        for (const bb of bBoxes) {
+          if (bb.maxX < minX - searchPad || bb.minX > maxX + searchPad || bb.maxZ < minZ - searchPad || bb.minZ > maxZ + searchPad) {
+            continue;
+          }
+          for (const [bx, bz] of bb.poly) {
+            for (let i = 0; i < road.points.length - 1; i++) {
+              const d = pointToSegDist(bx, bz, road.points[i][0], road.points[i][1], road.points[i + 1][0], road.points[i + 1][1]);
+              if (d >= 1.2 && d < minClearance) {
+                minClearance = d;
+              }
+            }
+          }
+        }
+        if (minClearance < targetW * 0.5 + 0.6) {
+          clampedW = Math.max(minW, Math.min(targetW, (minClearance - 0.6) * 2));
+        }
+      }
+
+      road.width = Number(clampedW.toFixed(2));
+      this.roadBBoxes.push({ road, minX, maxX, minZ, maxZ });
+    }
+
+    // 道路種別の変更をナビゲーションノードへ反映（平岸通=primary, 福住桑園通=secondary）
+    for (const node of raw.navNodes) {
+      let bestDist = 8.5;
+      let bestType: NavNode['roadType'] = node.roadType;
+      let bestPrio = ROAD_PRIORITY[bestType];
+      for (const rb of this.roadBBoxes) {
+        if (node.x < rb.minX - 8.5 || node.x > rb.maxX + 8.5 || node.z < rb.minZ - 8.5 || node.z > rb.maxZ + 8.5) {
+          continue;
+        }
+        const prio = ROAD_PRIORITY[rb.road.type];
+        const pts = rb.road.points;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const d = pointToSegDist(node.x, node.z, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+          if (d < bestDist && (prio > bestPrio || d < 3.0)) {
+            bestDist = d;
+            bestType = rb.road.type;
+            bestPrio = prio;
+          }
+        }
+      }
+      node.roadType = bestType;
+    }
   }
 
   public getSpawnCandidates(minDist = 320, maxDist = 920, area: SpawnArea = 'random'): NavNode[] {

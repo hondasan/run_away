@@ -37,9 +37,6 @@ import { TextureFactory } from '../world/TextureFactory';
 const HorrorPostShader = {
   uniforms: {
     tDiffuse: { value: null },
-    uTime: { value: 0 },
-    uChromatic: { value: 0.0012 },
-    uGlitch: { value: 0.0 },
     uVignette: { value: 0.36 },
   },
   vertexShader: `
@@ -51,24 +48,13 @@ const HorrorPostShader = {
   `,
   fragmentShader: `
     uniform sampler2D tDiffuse;
-    uniform float uTime;
-    uniform float uChromatic;
-    uniform float uGlitch;
     uniform float uVignette;
     varying vec2 vUv;
     void main() {
-      vec2 uv = vUv;
-      float band = sin(uv.y * 140.0 + uTime * 22.0) * sin(uv.y * 17.0 - uTime * 6.0);
-      uv.x += band * uGlitch * 0.012;
-      vec2 dir = uv - vec2(0.5);
-      float dist = length(dir);
-      vec2 shift = dir * uChromatic * (0.4 + dist * 1.4);
-      float r = texture2D(tDiffuse, uv + shift).r;
-      float g = texture2D(tDiffuse, uv).g;
-      float b = texture2D(tDiffuse, uv - shift).b;
-      vec3 col = vec3(r, g, b);
+      vec4 texel = texture2D(tDiffuse, vUv);
+      float dist = length(vUv - vec2(0.5));
       float vig = smoothstep(0.98, 0.25, dist);
-      col *= mix(1.0 - uVignette, 1.0, vig);
+      vec3 col = texel.rgb * mix(1.0 - uVignette, 1.0, vig);
       gl_FragColor = vec4(col, 1.0);
     }
   `,
@@ -212,7 +198,13 @@ export class GameEngine {
 
     buildTerrain(this.scene, this.mapData, this.textures);
     buildBuildings(this.scene, this.mapData, this.textures, assets.buildingParts);
-    this.stationCtrl = buildStationAndViaduct(this.scene, this.mapData, this.collision, this.textures);
+    this.stationCtrl = buildStationAndViaduct(
+      this.scene,
+      this.mapData,
+      this.collision,
+      this.textures,
+      assets.sumikawaStation
+    );
     this.propsCtrl = buildStreetProps(this.scene, this.mapData, this.navGraph, this.textures, assets.trafficSignal);
     this.landmarkCtrl = buildLandmarks(this.scene, this.mapData, this.navGraph, this.collision, this.textures);
     this.horrorCtrl = buildHorrorAtmosphere(this.scene, this.mapData, this.navGraph, this.textures, assets.eerieNpcs);
@@ -305,6 +297,7 @@ export class GameEngine {
     this.settings = settings;
     this.sound.setMasterVolume(settings.masterVolume);
     this.player?.setSensitivityMultiplier(settings.mouseSensitivity);
+    this.player?.setCameraShakeEnabled(settings.cameraShake === 'mild');
     const maxDpr = settings.quality === 'high' ? (this.isTouchCapable ? 1.35 : 1.75) : 1.0;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, maxDpr));
     this.bloomPass.strength = settings.quality === 'high' ? 0.3 : 0.14;
@@ -518,7 +511,7 @@ export class GameEngine {
   private handleFlashStrobe(): void {
     this.sound.playFlashStrobe();
     this.ui.triggerScreenFlash();
-    this.player.triggerCameraShake(0.05, 0.25);
+    this.player.triggerCameraShake(0.028, 0.18);
 
     const fwdX = -Math.sin(this.player.yaw);
     const fwdZ = -Math.cos(this.player.yaw);
@@ -590,7 +583,7 @@ export class GameEngine {
       if (c.ai.justSpotted) {
         this.encounters++;
         this.player.triggerAdrenaline(2.0);
-        this.player.triggerCameraShake(0.08, 0.35);
+        this.player.triggerCameraShake(0.035, 0.2);
         this.sound.playEncounterStinger();
       }
       if (c.ai.justLostSight) {
@@ -682,12 +675,9 @@ export class GameEngine {
       }
     }
 
-    // 恐怖度に応じたポストプロセス（色収差・VHS走査ジッター・周辺減光）
+    // 恐怖度に応じた自然な周辺減光（酔いやすい波打ち歪み・色収差は撤廃）
     const terror = nearestDist < 34 ? Math.max(0, 1 - nearestDist / 34) : 0;
-    this.horrorPass.uniforms.uTime.value = this.elapsedSec;
-    this.horrorPass.uniforms.uChromatic.value = 0.001 + terror * (anyChasing ? 0.0065 : 0.003);
-    this.horrorPass.uniforms.uGlitch.value = anyChasing ? 0.25 + terror * 0.65 : terror * 0.15;
-    this.horrorPass.uniforms.uVignette.value = 0.36 + terror * 0.28;
+    this.horrorPass.uniforms.uVignette.value = 0.34 + terror * 0.22;
 
     let pan = 0;
     if (nearestChaser) {

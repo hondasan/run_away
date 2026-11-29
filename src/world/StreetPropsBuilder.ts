@@ -59,8 +59,9 @@ export function buildStreetProps(
       for (let s = 0; s < steps; s++) {
         const t = (s + 0.5) / steps;
         const side = (i + s) % 2 === 0 ? 1 : -1;
-        const px = ax + (bx - ax) * t + nx * (road.width * 0.5 + 0.85) * side;
-        const pz = az + (bz - az) * t + nz * (road.width * 0.5 + 0.85) * side;
+        const lightOffset = road.width * 0.5 + (isMain ? 1.85 : 0.75);
+        const px = ax + (bx - ax) * t + nx * lightOffset * side;
+        const pz = az + (bz - az) * t + nz * lightOffset * side;
         if (!inSafeBounds(px, pz, 24)) continue;
 
         const cellKey = `${Math.round(px / 28)},${Math.round(pz / 28)}`;
@@ -153,12 +154,17 @@ export function buildStreetProps(
     if (!inSafeBounds(node.x, node.z, 26)) continue;
     const distToStation = Math.hypot(node.x - goal.x, node.z - goal.z);
 
+    const cornerPad =
+      node.roadType === 'primary' || node.roadType === 'secondary'
+        ? mapData.getRoadHalfWidthAt(node.x, node.z, node.roadType) + 1.85
+        : mapData.getRoadHalfWidthAt(node.x, node.z, node.roadType) + 0.85;
+
     // 街区表示板（澄川5条含む全域約110本）
     const pCell = `${Math.round(node.x / 72)},${Math.round(node.z / 72)}`;
     if (!placedPlateCells.has(pCell) && plateCount < 110) {
       placedPlateCells.add(pCell);
-      const px = node.x + 3.2;
-      const pz = node.z + 3.2;
+      const px = node.x + cornerPad * 0.78;
+      const pz = node.z + cornerPad * 0.78;
       const py = mapData.getElevation(px, pz);
       const addr = mapData.getAddressLabel(px, pz);
       poleCoords.push({ x: px, y: py, z: pz });
@@ -199,8 +205,8 @@ export function buildStreetProps(
     const gCell = `${Math.round(node.x / 110)},${Math.round(node.z / 110)}`;
     if (distToStation > 45 && !placedGuideCells.has(gCell) && guideCount < 48) {
       placedGuideCells.add(gCell);
-      const gx = node.x - 3.6;
-      const gz = node.z + 3.0;
+      const gx = node.x - cornerPad * 0.82;
+      const gz = node.z + cornerPad * 0.74;
       const gy = mapData.getElevation(gx, gz);
 
       const roadDist = navGraph.getRoadDistance(node.x, node.z, goal.x, goal.z);
@@ -314,7 +320,8 @@ export function buildStreetProps(
     const nb = n.neighbors.length > 0 ? mapData.raw.navNodes[n.neighbors[0]] : null;
     const dirAngle = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
     const sideAngle = dirAngle + Math.PI / 2;
-    const offsetDist = n.roadType === 'primary' || n.roadType === 'secondary' ? 5.6 : 3.4;
+    const roadHalf = mapData.getRoadHalfWidthAt(n.x, n.z, n.roadType);
+    const offsetDist = roadHalf + (n.roadType === 'primary' || n.roadType === 'secondary' ? 2.15 : 1.05);
 
     const hx = n.x + Math.sin(sideAngle) * offsetDist;
     const hz = n.z + Math.cos(sideAngle) * offsetDist;
@@ -644,8 +651,10 @@ function buildParkedSnowCars(
 
     const nb = n.neighbors.length > 0 ? mapData.raw.navNodes[n.neighbors[0]] : null;
     const yaw = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
-    const sideX = Math.cos(yaw) * (n.roadType === 'primary' ? 4.4 : 2.3);
-    const sideZ = -Math.sin(yaw) * (n.roadType === 'primary' ? 4.4 : 2.3);
+    const roadHalf = mapData.getRoadHalfWidthAt(n.x, n.z, n.roadType);
+    const carOffset = Math.max(2.3, roadHalf - 1.35);
+    const sideX = Math.cos(yaw) * carOffset;
+    const sideZ = -Math.sin(yaw) * carOffset;
     const cx = n.x + sideX;
     const cz = n.z + sideZ;
     cars.push({ x: cx, y: mapData.getElevation(cx, cz), z: cz, yaw });
@@ -705,7 +714,15 @@ function buildTrafficLightsAndCrosswalks(
         n.neighbors.length >= 4)
   );
 
-  const selected: { x: number; z: number; yaw: number; roadName: string; isFlashing: boolean; isMain: boolean }[] = [];
+  const selected: {
+    x: number;
+    z: number;
+    yaw: number;
+    roadName: string;
+    isFlashing: boolean;
+    isMain: boolean;
+    roadHalf: number;
+  }[] = [];
   for (const n of majorIntersections) {
     if (selected.some((s) => Math.hypot(s.x - n.x, s.z - n.z) < 52)) continue;
     const nb = mapData.raw.navNodes[n.neighbors[0]];
@@ -713,7 +730,8 @@ function buildTrafficLightsAndCrosswalks(
     const ctx = mapData.getLocationContext(n.x, n.z);
     const isMain = n.roadType === 'primary' || n.roadType === 'secondary';
     const isFlashing = !isMain && selected.length % 2 === 1;
-    selected.push({ x: n.x, z: n.z, yaw, roadName: ctx.nearestRoad, isFlashing, isMain });
+    const roadHalf = mapData.getRoadHalfWidthAt(n.x, n.z, n.roadType);
+    selected.push({ x: n.x, z: n.z, yaw, roadName: ctx.nearestRoad, isFlashing, isMain, roadHalf });
     if (selected.length >= 45) break;
   }
 
@@ -771,7 +789,7 @@ function buildTrafficLightsAndCrosswalks(
     ];
 
     for (const [cornerAngle, facingYaw, isGroupA] of cornerConfigs) {
-      const dist = 5.4;
+      const dist = (inter.roadHalf + (inter.isMain ? 1.45 : 0.75)) * 1.18;
       const px = inter.x + Math.sin(cornerAngle) * dist;
       const pz = inter.z + Math.cos(cornerAngle) * dist;
       const py = mapData.getElevation(px, pz);
@@ -852,17 +870,19 @@ function buildTrafficLightsAndCrosswalks(
       scene.add(g);
     }
 
-    // 4方向の横断歩道ゼブラ帯をデータ収集
+    // 4方向の横断歩道ゼブラ帯を道路幅に合わせて配置
+    const crossDist = inter.roadHalf + 1.15;
+    const stripeHalfCount = Math.min(5, Math.max(3, Math.floor(inter.roadHalf / 1.35)));
     for (let dir = 0; dir < 4; dir++) {
       const a = inter.yaw + dir * (Math.PI / 2);
-      const cx = inter.x + Math.sin(a) * 6.2;
-      const cz = inter.z + Math.cos(a) * 6.2;
+      const cx = inter.x + Math.sin(a) * crossDist;
+      const cz = inter.z + Math.cos(a) * crossDist;
       const perpX = Math.cos(a);
       const perpZ = -Math.sin(a);
-      for (let s = -3; s <= 3; s++) {
-        const sx = cx + perpX * (s * 1.15);
-        const sz = cz + perpZ * (s * 1.15);
-        const sy = mapData.getElevation(sx, sz) + 0.07;
+      for (let s = -stripeHalfCount; s <= stripeHalfCount; s++) {
+        const sx = cx + perpX * (s * 1.2);
+        const sz = cz + perpZ * (s * 1.2);
+        const sy = mapData.getElevation(sx, sz) + 0.09;
         zebraTransforms.push({ x: sx, y: sy, z: sz, yaw: a });
       }
     }
@@ -947,8 +967,9 @@ function buildBusStops(
     const nb = n.neighbors.length > 0 ? mapData.raw.navNodes[n.neighbors[0]] : null;
     const roadYaw = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
     const sideAngle = roadYaw + Math.PI / 2;
-    const bx = n.x + Math.sin(sideAngle) * 5.2;
-    const bz = n.z + Math.cos(sideAngle) * 5.2;
+    const busOffset = mapData.getRoadHalfWidthAt(n.x, n.z, n.roadType) + 1.5;
+    const bx = n.x + Math.sin(sideAngle) * busOffset;
+    const bz = n.z + Math.cos(sideAngle) * busOffset;
     const by = mapData.getElevation(bx, bz);
     const addr = mapData.getAddressLabel(bx, bz).replace('南区 ', '');
     const op: 'jotetsu' | 'chuo' = stops.length % 3 === 1 ? 'chuo' : 'jotetsu';
@@ -1014,10 +1035,7 @@ function buildGuardrailsAndSnowbanks(
 ): void {
   const goal = mapData.getGoalPosition();
   const rails: { x: number; y: number; z: number; yaw: number }[] = [];
-  const snowbanks: { x: number; y: number; z: number; yaw: number; scaleX: number; scaleY: number; scaleZ: number }[] =
-    [];
   const usedRail = new Set<string>();
-  const usedSnow = new Set<string>();
 
   for (const road of mapData.raw.roads) {
     const isMain = road.type === 'primary' || road.type === 'secondary';
@@ -1040,26 +1058,9 @@ function buildGuardrailsAndSnowbanks(
         if (!usedRail.has(rKey)) {
           usedRail.add(rKey);
           const side = i % 2 === 0 ? 1 : -1;
-          const rx = mx + nx * (road.width * 0.5 + 0.55) * side;
-          const rz = mz + nz * (road.width * 0.5 + 0.55) * side;
+          const rx = mx + nx * (road.width * 0.5 + 0.35) * side;
+          const rz = mz + nz * (road.width * 0.5 + 0.35) * side;
           rails.push({ x: rx, y: mapData.getElevation(rx, rz), z: rz, yaw });
-        }
-      } else if (road.type === 'residential' && snowbanks.length < 150) {
-        const sKey = `${Math.round(mx / 36)},${Math.round(mz / 36)}`;
-        if (!usedSnow.has(sKey)) {
-          usedSnow.add(sKey);
-          const side = (i % 2 === 0 ? 1 : -1);
-          const sx = mx + nx * (road.width * 0.5 + 0.8) * side;
-          const sz = mz + nz * (road.width * 0.5 + 0.8) * side;
-          snowbanks.push({
-            x: sx,
-            y: mapData.getElevation(sx, sz),
-            z: sz,
-            yaw,
-            scaleX: 0.9 + ((i * 7) % 5) * 0.12,
-            scaleY: 0.65 + ((i * 3) % 4) * 0.16,
-            scaleZ: 1.6 + ((i * 11) % 5) * 0.35,
-          });
         }
       }
     }
@@ -1099,23 +1100,6 @@ function buildGuardrailsAndSnowbanks(
     });
     scene.add(railInst, railSnowInst, postInst);
   }
-
-  if (snowbanks.length > 0) {
-    const moundGeo = new THREE.SphereGeometry(0.95, 8, 6, 0, Math.PI * 2, 0, Math.PI * 0.52);
-    const moundInst = new THREE.InstancedMesh(
-      moundGeo,
-      new THREE.MeshStandardMaterial({ color: 0xdbe7f5, roughness: 0.94 }),
-      snowbanks.length
-    );
-    snowbanks.forEach((s, idx) => {
-      dummy.position.set(s.x, s.y - 0.05, s.z);
-      dummy.rotation.set(0, s.yaw, 0);
-      dummy.scale.set(s.scaleX, s.scaleY, s.scaleZ);
-      dummy.updateMatrix();
-      moundInst.setMatrixAt(idx, dummy.matrix);
-    });
-    scene.add(moundInst);
-  }
 }
 
 /**
@@ -1139,8 +1123,9 @@ function buildResidentialDetails(
     const nb = n.neighbors.length > 0 ? mapData.raw.navNodes[n.neighbors[0]] : null;
     const roadYaw = nb ? Math.atan2(nb.x - n.x, nb.z - n.z) : 0;
     const sideAngle = roadYaw + (spots.length % 2 === 0 ? Math.PI / 2 : -Math.PI / 2);
-    const px = n.x + Math.sin(sideAngle) * 4.8;
-    const pz = n.z + Math.cos(sideAngle) * 4.8;
+    const cpOffset = mapData.getRoadHalfWidthAt(n.x, n.z, n.roadType) + 2.35;
+    const px = n.x + Math.sin(sideAngle) * cpOffset;
+    const pz = n.z + Math.cos(sideAngle) * cpOffset;
     spots.push({ x: px, y: mapData.getElevation(px, pz), z: pz, yaw: roadYaw });
   }
 

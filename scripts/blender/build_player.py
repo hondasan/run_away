@@ -18,6 +18,7 @@ from mathutils import Vector
 
 OUT_PATH = "/Users/honda/town_hor/public/models/player.glb"
 COAT_TEX_PATH = "/Users/honda/town_hor/public/textures/winter-coat-fabric.jpg"
+FACE_TEX_PATH = "/Users/honda/town_hor/public/textures/player-face-real.jpg"
 
 
 def clear_scene():
@@ -70,16 +71,28 @@ def generate_knit_textures():
     return make_packed_image("KnitAlbedo", albedo, "sRGB")
 
 
+def load_face_texture():
+    if os.path.exists(FACE_TEX_PATH):
+        img = bpy.data.images.load(FACE_TEX_PATH)
+        img.colorspace_settings.name = "sRGB"
+        img.pack()
+        return img
+    return None
+
+
 def build_materials():
     parka_alb, parka_rgh = load_or_generate_coat_textures()
     knit_alb = generate_knit_textures()
+    face_alb = load_face_texture()
 
-    def make_mat(name, alb=None, rgh=None, color=(0.5, 0.5, 0.5), roughness=0.6, metallic=0.0, emission=None, em_str=0.0):
+    def make_mat(name, alb=None, rgh=None, color=(0.5, 0.5, 0.5), roughness=0.6, metallic=0.0, emission=None, em_str=0.0, sss=0.0):
         mat = bpy.data.materials.new(name=name)
         mat.use_nodes = True
         nt = mat.node_tree
         bsdf = nt.nodes.get("Principled BSDF")
         set_input(bsdf, ["Metallic"], metallic)
+        if sss > 0.0:
+            set_input(bsdf, ["Subsurface Weight", "Subsurface"], sss)
         if alb:
             t = nt.nodes.new("ShaderNodeTexImage")
             t.image = alb
@@ -98,20 +111,23 @@ def build_materials():
         return mat
 
     parka_mat = make_mat("Parka", alb=parka_alb, rgh=parka_rgh)
-    stripe_mat = make_mat("Reflective", color=(0.82, 0.88, 0.96), roughness=0.25, emission=(0.18, 0.25, 0.34), em_str=0.5)
-    scarf_mat = make_mat("Scarf", alb=knit_alb, roughness=0.92)
-    hat_mat = make_mat("Beanie", color=(0.45, 0.14, 0.17), roughness=0.88)
-    fur_mat = make_mat("HoodFur", color=(0.68, 0.63, 0.58), roughness=0.95)
-    skin_mat = make_mat("Skin", color=(0.79, 0.62, 0.52), roughness=0.58)
-    hair_mat = make_mat("Hair", color=(0.06, 0.05, 0.05), roughness=0.82)
-    pants_mat = make_mat("Pants", color=(0.10, 0.12, 0.17), roughness=0.76)
-    boot_mat = make_mat("Boots", color=(0.14, 0.10, 0.08), roughness=0.62)
-    glove_mat = make_mat("Gloves", color=(0.07, 0.08, 0.11), roughness=0.82)
-    torch_mat = make_mat("Torch", color=(0.14, 0.16, 0.20), roughness=0.32, metallic=0.85)
+    stripe_mat = make_mat("Reflective", color=(0.76, 0.84, 0.94), roughness=0.25, emission=(0.14, 0.20, 0.28), em_str=0.38)
+    scarf_mat = make_mat("Scarf", alb=knit_alb, roughness=0.90)
+    hat_mat = make_mat("Beanie", color=(0.24, 0.14, 0.16), roughness=0.88)
+    fur_mat = make_mat("HoodFur", color=(0.62, 0.56, 0.50), roughness=0.95)
+    face_mat = make_mat("FaceSkin", alb=face_alb, color=(0.77, 0.60, 0.51), roughness=0.52, sss=0.08)
+    pants_mat = make_mat("Pants", color=(0.09, 0.11, 0.16), roughness=0.78)
+    boot_mat = make_mat("Boots", color=(0.13, 0.09, 0.07), roughness=0.58)
+    glove_mat = make_mat("Gloves", color=(0.07, 0.08, 0.11), roughness=0.78)
+    torch_mat = make_mat("Torch", color=(0.14, 0.16, 0.20), roughness=0.28, metallic=0.88)
+    hair_mat = make_mat("Hair", color=(0.04, 0.035, 0.035), roughness=0.76)
+    neck_skin_mat = make_mat("NeckSkin", color=(0.74, 0.57, 0.49), roughness=0.58, sss=0.05)
+    trim_mat = make_mat("ParkaTrim", color=(0.06, 0.08, 0.12), roughness=0.45, metallic=0.25)
 
     return [
         parka_mat, stripe_mat, scarf_mat, hat_mat, fur_mat,
-        skin_mat, pants_mat, boot_mat, glove_mat, torch_mat, hair_mat,
+        face_mat, pants_mat, boot_mat, glove_mat, torch_mat,
+        hair_mat, neck_skin_mat, trim_mat,
     ]
 
 
@@ -188,98 +204,142 @@ def tag_region(vert_list, region_map, label):
 def assign_uv_planar(bm):
     uv_layer = bm.loops.layers.uv.verify()
     for f in bm.faces:
-        for loop in f.loops:
-            co = loop.vert.co
-            ang = math.atan2(co.y, co.x) / math.tau + 0.5
-            loop[uv_layer].uv = (ang * 2.5, co.z * 1.1)
+        if f.material_index == 5:
+            # 頭部・顔面メッシュ：前面 (+Y) へ実写日本人の顔テクスチャを正射影 UV マッピング
+            for loop in f.loops:
+                co = loop.vert.co
+                if co.y >= -0.005:
+                    u = max(0.06, min(0.94, 0.5 - co.x / 0.185))
+                else:
+                    # 側頭部〜後頭部は端の肌色のみを使い目鼻の回り込みを防止
+                    u = 0.06 if co.x >= 0 else 0.94
+                v = max(0.03, min(0.96, (co.z - 1.492) / 0.235))
+                loop[uv_layer].uv = (u, v)
+        else:
+            for loop in f.loops:
+                co = loop.vert.co
+                ang = math.atan2(co.y, co.x) / math.tau + 0.5
+                loop[uv_layer].uv = (ang * 2.5, co.z * 1.1)
 
 
 def build_player_mesh_and_weights(mats):
     bm = bmesh.new()
     region = {}
 
-    # 1. Anatomical 8-head Winter Parka Torso (facing +Y; Z=0.78..1.44)
+    # 1. リアル 8 頭身ウィンターダウンパーカー（+Y が正面；Z=0.76..1.45）
     def parka_sculpt(pos: Vector, t: float, ang: float) -> Vector:
-        # Tailored waist taper & broadened shoulders
-        waist = 0.88 if 0.25 < t < 0.55 else 1.0
-        shoulder = 1.12 if t > 0.78 else 1.0
+        waist = 0.87 if 0.24 < t < 0.56 else (1.06 if t < 0.15 else 1.0)
+        shoulder = 1.14 if t > 0.78 else 1.0
         pos.x *= waist * shoulder
-        pos.y *= 0.66 * waist
-        # Quilted baffle seams
-        puff = 0.011 * abs(math.sin(t * math.pi * 6.0))
+        pos.y *= 0.67 * waist
+        # 防寒ダウンのキルティング段差
+        puff = 0.013 * abs(math.sin(t * math.pi * 6.5))
         pos.x += math.cos(ang) * puff
         pos.y += math.sin(ang) * puff
         return pos
 
-    v_torso = add_capsule(bm, (0, 0, 0.78), (0, 0, 1.44), 0.195, 0.205, segs=22, rings=14, mat_index=0, flare_fn=parka_sculpt)
+    v_torso = add_capsule(bm, (0, 0, 0.76), (0, 0, 1.44), 0.198, 0.208, segs=26, rings=16, mat_index=0, flare_fn=parka_sculpt)
     tag_region(v_torso, region, "torso")
 
-    # Subtle reflective trim across upper back/chest
+    # 前立てジッパーフラップ・スタンドカラー・胸/腰ポケット・反射テープ
+    v_placket = add_capsule(
+        bm, (0, 0.125, 0.78), (0, 0.132, 1.43), 0.022, 0.021, segs=8, rings=8, mat_index=12
+    )
+    tag_region(v_placket, region, "torso")
+
+    v_collar = add_capsule(
+        bm, (0, 0.0, 1.39), (0, 0.0, 1.49), 0.128, 0.132, segs=22, rings=3, mat_index=0
+    )
+    tag_region(v_collar, region, "chest")
+
+    for sx in (-1.0, 1.0):
+        v_pkt = add_capsule(
+            bm, (sx * 0.115, 0.105, 0.89), (sx * 0.135, 0.102, 0.99), 0.022, 0.018, segs=8, rings=3, mat_index=12
+        )
+        tag_region(v_pkt, region, "torso")
+
     v_band = add_capsule(
-        bm, (0, 0, 1.24), (0, 0, 1.27), 0.195, 0.195, segs=20, rings=2, mat_index=1,
-        flare_fn=lambda p, t, a: Vector((p.x * 1.04, p.y * 0.68, p.z))
+        bm, (0, 0, 1.24), (0, 0, 1.265), 0.198, 0.198, segs=22, rings=2, mat_index=1,
+        flare_fn=lambda p, t, a: Vector((p.x * 1.04, p.y * 0.69, p.z))
     )
     tag_region(v_band, region, "chest")
 
-    # Dropped winter hood + realistic fur rim on back (-Y)
-    v_hood = add_sphere(bm, (0.0, -0.13, 1.44), (0.145, 0.13, 0.105), 18, 12, mat_index=0)
-    v_fur = add_sphere(bm, (0.0, -0.17, 1.46), (0.15, 0.08, 0.065), 16, 10, mat_index=4)
+    # 背面の防寒フード＋リアルファーリム（-Y 側）
+    v_hood = add_sphere(bm, (0.0, -0.135, 1.43), (0.148, 0.132, 0.112), 20, 12, mat_index=0)
+    v_fur = add_sphere(bm, (0.0, -0.175, 1.455), (0.155, 0.085, 0.068), 18, 10, mat_index=4)
     tag_region(v_hood + v_fur, region, "chest")
 
-    # Neck & draped knit scarf
-    v_neck = add_capsule(bm, (0, 0, 1.41), (0, 0.01, 1.54), 0.056, 0.052, segs=14, rings=3, mat_index=5)
-    v_scarf_ring = add_capsule(bm, (0, 0, 1.42), (0, 0, 1.50), 0.105, 0.102, segs=18, rings=3, mat_index=2)
-    v_scarf_tail = add_capsule(bm, (0.065, -0.145, 1.43), (0.085, -0.185, 1.17), 0.038, 0.036, segs=10, rings=5, mat_index=2)
+    # 首＆厚手リブニットマフラー（前後に自然垂れ）
+    v_neck = add_capsule(bm, (0, 0, 1.41), (0, 0.01, 1.54), 0.055, 0.051, segs=16, rings=3, mat_index=11)
+    v_scarf_ring = add_capsule(bm, (0, 0.005, 1.425), (0, 0.005, 1.505), 0.104, 0.100, segs=20, rings=4, mat_index=2)
+    v_scarf_tail_b = add_capsule(bm, (0.065, -0.142, 1.43), (0.088, -0.185, 1.15), 0.036, 0.034, segs=10, rings=5, mat_index=2)
+    v_scarf_tail_f = add_capsule(bm, (-0.045, 0.132, 1.43), (-0.055, 0.148, 1.20), 0.034, 0.032, segs=10, rings=5, mat_index=2)
     tag_region(v_neck + v_scarf_ring, region, "neck")
-    tag_region(v_scarf_tail, region, "chest")
+    tag_region(v_scarf_tail_b + v_scarf_tail_f, region, "chest")
 
-    # 2. Realistic 8-Head Sculpted Head + Hair + Knit Beanie (Z=1.50..1.76)
+    # 2. 実写顔面 UV 付き精密頭部＋黒髪＋冬用リブニット帽（Z=1.49..1.76）
     def head_sculpt(p: Vector) -> Vector:
-        # +Y is face front
+        # 顎と頬の絞込み
         if p.z < 0:
-            p.x *= 0.78 + 0.18 * (1.0 + p.z)
-        if p.y > 0.45 and abs(p.x) < 0.12 and -0.25 < p.z < 0.12:
-            p.y += 0.15 * (1.0 - abs(p.x) / 0.12)
-        for sx in (-0.34, 0.34):
-            d = math.hypot(p.x - sx, p.z - 0.08)
-            if p.y > 0.35 and d < 0.24:
-                p.y -= 0.09 * math.cos(d / 0.24 * math.pi * 0.5)
+            p.x *= 0.74 + 0.22 * (1.0 + p.z)
+            if p.y > 0.2:
+                p.y *= 0.94
+        # 正面顔面の穏やかな平面化＋鼻梁・鼻先の立体造形
+        if p.y > 0.35:
+            p.y = p.y * 0.92 + 0.04
+        if p.y > 0.45 and abs(p.x) < 0.13 and -0.22 < p.z < 0.18:
+            nose_t = 1.0 - abs(p.x) / 0.13
+            z_bell = max(0.0, 1.0 - abs(p.z + 0.04) / 0.22)
+            p.y += 0.14 * nose_t * z_bell
+        # 左右の眼窩くぼみ
+        for sx in (-0.33, 0.33):
+            d = math.hypot(p.x - sx, p.z - 0.10)
+            if p.y > 0.35 and d < 0.22:
+                p.y -= 0.065 * math.cos(d / 0.22 * math.pi * 0.5)
+        # 眉骨ライン
+        if p.y > 0.4 and 0.16 < p.z < 0.32 and abs(p.x) < 0.55:
+            p.y += 0.045
         return p
 
-    v_head = add_sphere(bm, (0.0, 0.01, 1.615), (0.092, 0.106, 0.118), 26, 18, mat_index=5, deform_fn=head_sculpt)
-    v_hair = add_sphere(bm, (0.0, -0.012, 1.625), (0.096, 0.105, 0.108), 18, 12, mat_index=10)
-    v_beanie = add_sphere(bm, (0.0, 0.0, 1.655), (0.101, 0.112, 0.096), 22, 14, mat_index=3)
-    v_cuff = add_capsule(bm, (0.0, 0.0, 1.628), (0.0, 0.0, 1.675), 0.105, 0.105, segs=22, rings=2, mat_index=3)
-    v_pom = add_sphere(bm, (0.0, -0.025, 1.76), (0.034, 0.034, 0.034), 12, 8, mat_index=2)
-    tag_region(v_head + v_hair + v_beanie + v_cuff + v_pom, region, "head")
+    v_head = add_sphere(bm, (0.0, 0.012, 1.615), (0.090, 0.105, 0.118), 32, 22, mat_index=5, deform_fn=head_sculpt)
+    # 側頭部〜襟足〜前髪の自然な黒髪シルエット
+    v_hair = add_sphere(bm, (0.0, -0.016, 1.622), (0.094, 0.103, 0.106), 20, 14, mat_index=10)
+    v_bangs = add_sphere(bm, (0.0, 0.056, 1.678), (0.078, 0.052, 0.036), 16, 8, mat_index=10)
+    v_beanie = add_sphere(bm, (0.0, -0.004, 1.662), (0.100, 0.111, 0.094), 24, 14, mat_index=3)
+    v_cuff = add_capsule(bm, (0.0, -0.002, 1.635), (0.0, -0.002, 1.682), 0.104, 0.104, segs=24, rings=3, mat_index=3)
+    v_pom = add_sphere(bm, (0.0, -0.025, 1.762), (0.032, 0.032, 0.032), 12, 8, mat_index=2)
+    tag_region(v_head + v_hair + v_bangs + v_beanie + v_cuff + v_pom, region, "head")
 
-    # 3. Articulated Arms, Gloves & LED Flashlight (+X = Right when facing +Y)
+    # 3. 腕・指分け防寒グローブ・タクティカル懐中電灯（+X が右）
     for side, sx in (("R", 1.0), ("L", -1.0)):
-        sh = (sx * 0.225, 0.0, 1.38)
-        el = (sx * 0.245, -0.01, 1.11)
+        sh = (sx * 0.228, 0.0, 1.38)
+        el = (sx * 0.246, -0.01, 1.11)
         wr = (sx * 0.240, 0.04, 0.85)
-        v_ua = add_capsule(bm, sh, el, 0.072, 0.062, segs=14, rings=6, mat_index=0)
-        v_fa = add_capsule(bm, el, wr, 0.061, 0.049, segs=14, rings=6, mat_index=0)
-        v_gl = add_sphere(bm, (sx * 0.240, 0.05, 0.80), (0.040, 0.048, 0.055), 12, 8, mat_index=8)
+        v_ua = add_capsule(bm, sh, el, 0.073, 0.063, segs=16, rings=7, mat_index=0)
+        v_fa = add_capsule(bm, el, wr, 0.062, 0.049, segs=16, rings=7, mat_index=0)
+        v_cuff_slv = add_capsule(bm, (sx * 0.240, 0.035, 0.87), (sx * 0.240, 0.043, 0.835), 0.053, 0.052, segs=12, rings=2, mat_index=12)
+        v_gl = add_sphere(bm, (sx * 0.240, 0.05, 0.805), (0.036, 0.046, 0.052), 14, 8, mat_index=8)
+        v_thb = add_capsule(bm, (sx * 0.212, 0.05, 0.82), (sx * 0.205, 0.088, 0.79), 0.014, 0.012, segs=8, rings=2, mat_index=8)
         tag_region(v_ua, region, f"uarm_{side}")
-        tag_region(v_fa, region, f"farm_{side}")
-        tag_region(v_gl, region, f"hand_{side}")
+        tag_region(v_fa + v_cuff_slv, region, f"farm_{side}")
+        tag_region(v_gl + v_thb, region, f"hand_{side}")
         if side == "R":
-            v_torch = add_capsule(bm, (sx * 0.240, -0.04, 0.80), (sx * 0.240, 0.17, 0.80), 0.021, 0.029, segs=12, rings=3, mat_index=9)
+            v_torch = add_capsule(bm, (sx * 0.240, -0.045, 0.80), (sx * 0.240, 0.18, 0.80), 0.020, 0.028, segs=14, rings=4, mat_index=9)
             tag_region(v_torch, region, "hand_R")
 
-    # 4. Natural Tapered Winter Trousers & Boots
+    # 4. 立体防寒パンツ・雪道用ラグソールウィンターブーツ
     for side, sx in (("R", 1.0), ("L", -1.0)):
         hip = (sx * 0.105, 0.0, 0.83)
         knee = (sx * 0.105, 0.01, 0.44)
         ankle = (sx * 0.105, -0.01, 0.095)
-        v_th = add_capsule(bm, hip, knee, 0.094, 0.072, segs=14, rings=6, mat_index=6)
-        v_sh = add_capsule(bm, knee, ankle, 0.070, 0.055, segs=14, rings=6, mat_index=6)
-        v_boot_cuff = add_capsule(bm, (sx * 0.105, 0.0, 0.07), (sx * 0.105, 0.0, 0.15), 0.062, 0.060, segs=12, rings=2, mat_index=7)
-        v_boot = add_sphere(bm, (sx * 0.105, 0.045, 0.052), (0.058, 0.138, 0.052), 14, 10, mat_index=7)
+        v_th = add_capsule(bm, hip, knee, 0.095, 0.072, segs=16, rings=7, mat_index=6)
+        v_sh = add_capsule(bm, knee, ankle, 0.070, 0.055, segs=16, rings=7, mat_index=6)
+        v_boot_cuff = add_capsule(bm, (sx * 0.105, 0.0, 0.07), (sx * 0.105, 0.0, 0.158), 0.062, 0.060, segs=14, rings=3, mat_index=7)
+        v_boot = add_sphere(bm, (sx * 0.105, 0.045, 0.054), (0.058, 0.140, 0.050), 16, 10, mat_index=7)
+        v_sole = add_capsule(bm, (sx * 0.105, -0.065, 0.015), (sx * 0.105, 0.165, 0.015), 0.054, 0.048, segs=12, rings=3, mat_index=12)
         tag_region(v_th, region, f"thigh_{side}")
         tag_region(v_sh + v_boot_cuff, region, f"shin_{side}")
-        tag_region(v_boot, region, f"foot_{side}")
+        tag_region(v_boot + v_sole, region, f"foot_{side}")
 
     assign_uv_planar(bm)
     bm.normal_update()
