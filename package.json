@@ -12,6 +12,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@trystero-p2p/mqtt": "^0.27.0",
     "three": "^0.174.0"
   },
   "devDependencies": {

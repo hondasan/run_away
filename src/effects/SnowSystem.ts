@@ -1,5 +1,14 @@
 import * as THREE from 'three';
 
+const SIN_LUT_SIZE = 256;
+const SIN_LUT = new Float32Array(SIN_LUT_SIZE);
+const COS_LUT = new Float32Array(SIN_LUT_SIZE);
+for (let i = 0; i < SIN_LUT_SIZE; i++) {
+  const a = (i / SIN_LUT_SIZE) * Math.PI * 2;
+  SIN_LUT[i] = Math.sin(a);
+  COS_LUT[i] = Math.cos(a);
+}
+
 /**
  * プレイヤー周囲のボックス空間を循環する真冬の降雪パーティクルシステム。
  */
@@ -8,6 +17,7 @@ export class SnowSystem {
   private readonly count: number;
   private readonly positions: Float32Array;
   private readonly speeds: Float32Array;
+  private readonly phaseOffsets: Uint8Array;
   private readonly boxW = 44;
   private readonly boxH = 26;
   private time = 0;
@@ -16,12 +26,14 @@ export class SnowSystem {
     this.count = count;
     this.positions = new Float32Array(count * 3);
     this.speeds = new Float32Array(count);
+    this.phaseOffsets = new Uint8Array(count);
 
     for (let i = 0; i < count; i++) {
       this.positions[i * 3] = (Math.random() - 0.5) * this.boxW;
       this.positions[i * 3 + 1] = Math.random() * this.boxH - 4;
       this.positions[i * 3 + 2] = (Math.random() - 0.5) * this.boxW;
       this.speeds[i] = 2.2 + Math.random() * 2.4;
+      this.phaseOffsets[i] = Math.floor(Math.random() * SIN_LUT_SIZE);
     }
 
     const geo = new THREE.BufferGeometry();
@@ -46,12 +58,17 @@ export class SnowSystem {
     const halfW = this.boxW * 0.5;
     const minY = centerY - 3;
     const maxY = centerY + this.boxH - 3;
+    const timeStep = Math.floor(this.time * 40);
+    const windStep = 0.9 * windFactor * dt;
+    const swayAmpX = 0.65 * windFactor * dt;
+    const swayAmpZ = 0.45 * windFactor * dt;
 
     for (let i = 0; i < this.count; i++) {
       const idx = i * 3;
-      let px = this.positions[idx] + Math.sin(this.time * 1.4 + i) * 0.65 * windFactor * dt + 0.9 * windFactor * dt;
+      const lutIdx = (this.phaseOffsets[i] + timeStep) & 255;
+      let px = this.positions[idx] + SIN_LUT[lutIdx] * swayAmpX + windStep;
       let py = this.positions[idx + 1] - this.speeds[i] * dt;
-      let pz = this.positions[idx + 2] + Math.cos(this.time * 1.1 + i * 0.7) * 0.45 * windFactor * dt;
+      let pz = this.positions[idx + 2] + COS_LUT[lutIdx] * swayAmpZ;
 
       if (py < minY) py = maxY - Math.random() * 2;
       if (py > maxY) py = minY + Math.random() * 2;

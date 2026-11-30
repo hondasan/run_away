@@ -5,7 +5,7 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { ChaserAI } from '../ai/ChaserAI';
+import { ChaserAI, type PlayerPerceptionSnapshot } from '../ai/ChaserAI';
 import { ChaserMesh } from '../ai/ChaserMesh';
 import { NavGraph } from '../ai/NavGraph';
 import { SurvivorAI } from '../ai/SurvivorAI';
@@ -16,7 +16,26 @@ import { FootprintSystem } from '../effects/FootprintSystem';
 import { OniBeamEffect } from '../effects/OniBeamEffect';
 import { SnowSystem } from '../effects/SnowSystem';
 import { CollisionSystem } from '../physics/CollisionSystem';
-import { PlayerController } from '../player/PlayerController';
+import { PlayerController, type PlayerRole } from '../player/PlayerController';
+import {
+  OnlineSessionManager,
+  computeOniBeamHumanSnareSec,
+  evaluateOnlineMatchOutcome,
+  resolveMatchRoles,
+} from '../online/OnlineSessionManager';
+import {
+  DEFAULT_ONLINE_CONFIG,
+  parseRoomCodeFromUrl,
+  round2,
+  type AiChaserSnap,
+  type AiSurvivorSnap,
+  type OnlineMessage,
+  type OnlineRoomConfig,
+  type PlayerNetState,
+  type SkillFxMessage,
+  type SkillReqMessage,
+} from '../online/OnlineTypes';
+import { RemoteEntityInterpolator } from '../online/RemoteEntityInterpolator';
 import {
   computeGameRank,
   computeOniRank,
@@ -29,11 +48,13 @@ import {
   type GameEventMarker,
   type GameMode,
   type GameSettings,
+  type LocationContext,
+  type OnlineWinReason,
   type SpawnArea,
   type SumikawaMapData,
   type TrailPoint,
 } from '../types/map';
-import { HudAndScreens, type OniHudState } from '../ui/HudAndScreens';
+import { HudAndScreens, type OniHudState, type OnlineHudState } from '../ui/HudAndScreens';
 import { buildBuildings } from '../world/BuildingBuilder';
 import { buildHorrorAtmosphere, type HorrorAtmosphereController } from '../world/HorrorAtmosphereBuilder';
 import { buildLandmarks, type LandmarkController } from '../world/LandmarkBuilder';
@@ -70,13 +91,14 @@ const HorrorPostShader = {
   `,
 };
 
-type EnginePhase = 'loading' | 'title' | 'playing' | 'paused' | 'jumpscare' | 'result';
+type EnginePhase = 'loading' | 'title' | 'online_lobby' | 'playing' | 'paused' | 'jumpscare' | 'result';
 
 export class GameEngine {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly composer: EffectComposer;
   private readonly bloomPass: UnrealBloomPass;
   private readonly horrorPass: ShaderPass;
+  private usePostProcessing = false;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly ui: HudAndScreens;
@@ -101,7 +123,8 @@ export class GameEngine {
   private activeChaserCount = 1;
   private activeSurvivorCount = 5;
   private settings: GameSettings = loadGameSettings();
-  private chasers: { ai: ChaserAI; mesh: ChaserMesh; stepAccum: number }[] = [];
+  private chasers: { id: number; ai: ChaserAI; mesh: ChaserMesh; stepAccum: number }[] = [];
+  private nextChaserId = 1;
   private survivors: { ai: SurvivorAI; mesh: SurvivorMesh; stepAccum: number }[] = [];
   private chaserGltfAsset: GLTF | null = null;
   private playerGltfAsset: GLTF | null = null;
@@ -109,6 +132,36 @@ export class GameEngine {
   private breaths: BreathSystem | null = null;
   private oniBeamEffect: OniBeamEffect | null = null;
   private survivorLightPool: THREE.PointLight[] = [];
+
+  private onlineSession!: OnlineSessionManager;
+  private remoteInterp!: RemoteEntityInterpolator;
+  private onlineConfig: OnlineRoomConfig = { ...DEFAULT_ONLINE_CONFIG };
+  private onlineLocalRole: PlayerRole = 'survivor';
+  private onlineHostRole: PlayerRole = 'oni';
+  private onlineOpponentName = '相手';
+  private onlineMenuOpen = false;
+  private onlineNetSyncAccum = 0;
+  private onlineGuestNetState: PlayerNetState | null = null;
+  private onlineGuestTrail: TrailPoint[] = [];
+  private onlineGuestStunPending = 0;
+  private onlineGuestSnarePending = 0;
+  private onlineGuestWarpPending = 0;
+  private onlineMatchEnded = false;
+  private onlineJumpscarePos: { x: number; y: number; z: number; yaw: number } | null = null;
+  private pendingOnlineResult: {
+    winner: 'oni' | 'survivor';
+    reason: OnlineWinReason;
+    elapsedSec: number;
+    infectedCount: number;
+    escapedCount: number;
+    hostTrail: TrailPoint[];
+    guestTrail: TrailPoint[];
+    chaserTrails: TrailPoint[][];
+    survivorTrails: TrailPoint[][];
+    eventMarkers: GameEventMarker[];
+  } | null = null;
+  private cachedLocation: LocationContext | null = null;
+  private locationCacheTimer = 0;
 
   private elapsedSec = 0;
   private startAddress = '';
@@ -188,11 +241,23 @@ export class GameEngine {
       onBackToTitle: () => this.returnToTitle(),
       onPauseRequest: () => {
         if (this.phase === 'playing') {
-          this.phase = 'paused';
-          this.ui.showPause(true);
+          if (this.mode === 'online') {
+            this.onlineMenuOpen = true;
+            this.ui.showPause(true, true);
+          } else {
+            this.phase = 'paused';
+            this.ui.showPause(true, false);
+          }
         }
       },
       onSettingsChange: (s) => this.applySettings(s),
+      onOnlineCreateRoom: (nickname) => this.handleOnlineCreateRoom(nickname),
+      onOnlineJoinRoom: (roomCode, nickname) => this.handleOnlineJoinRoom(roomCode, nickname),
+      onOnlineConfigChange: (patch) => this.onlineSession.updateConfig(patch),
+      onOnlineStartMatch: () => this.startOnlineMatchAsHost(false),
+      onOnlineLeaveRoom: () => this.handleOnlineLeaveRoom(),
+      onOnlineRematch: (swapRoles) => this.startOnlineMatchAsHost(swapRoles),
+      onOnlineReturnLobby: () => this.handleOnlineReturnLobby(),
       onTouchMove: (x, y) => this.player?.setVirtualMove(x, y),
       onTouchLook: (dx, dy) => this.player?.applyLookDelta(dx, dy),
       onTouchSprintChange: (active) => this.player?.setTouchSprint(active),
@@ -205,6 +270,24 @@ export class GameEngine {
       onTouchOniOrder: () => this.handleOniOrderCycle(),
       onTouchViewToggle: () => this.player?.toggleViewMode(),
       onTouchHideToggle: () => this.player?.toggleHide(),
+    });
+
+    this.remoteInterp = new RemoteEntityInterpolator(this.scene);
+    this.onlineSession = new OnlineSessionManager({
+      onSnapshot: (snap) => {
+        this.onlineConfig = { ...snap.config };
+        if (snap.remoteName) this.onlineOpponentName = snap.remoteName;
+        if (this.phase === 'online_lobby' || snap.status === 'connecting' || snap.status === 'error' || snap.status === 'lobby') {
+          if (snap.status !== 'idle' && this.phase !== 'playing' && this.phase !== 'jumpscare' && this.phase !== 'result') {
+            this.phase = 'online_lobby';
+            this.ui.showOnlineLobby(snap);
+          } else {
+            this.ui.updateOnlineLobby(snap);
+          }
+        }
+      },
+      onMessage: (msg) => this.handleOnlineMessage(msg),
+      onDisconnectedDuringMatch: (reason) => this.handleOnlineDisconnect(reason),
     });
 
     this.bindEvents();
@@ -279,10 +362,11 @@ export class GameEngine {
       assets.player
     );
     this.player.setFlashlightCookie(this.textures.getFlashlightCookieTexture());
+    this.remoteInterp.setAssets(this.textures.getChaserSkinPBR(), this.chaserGltfAsset, this.playerGltfAsset);
     this.applySettings(this.settings);
 
     this.ui.initMapData(this.mapData);
-    this.snow = new SnowSystem(this.scene, this.textures.getSnowParticleTexture(), 3800);
+    this.snow = new SnowSystem(this.scene, this.textures.getSnowParticleTexture(), this.getEffectiveSnowCount(3800));
     this.footprints = new FootprintSystem(this.scene);
     this.breaths = new BreathSystem(this.scene);
     this.oniBeamEffect = new OniBeamEffect(this.scene);
@@ -294,6 +378,10 @@ export class GameEngine {
 
     this.phase = 'title';
     this.ui.showTitle();
+    const inviteCode = parseRoomCodeFromUrl(window.location.search);
+    if (inviteCode) {
+      this.ui.setInitialInviteCode(inviteCode);
+    }
     this.lastTime = performance.now();
     requestAnimationFrame((t) => this.loop(t));
   }
@@ -348,13 +436,42 @@ export class GameEngine {
     pmrem.dispose();
   }
 
+  private getEffectiveSnowCount(desiredCount: number): number {
+    const cap = this.settings.quality === 'low' ? 900 : this.settings.quality === 'medium' ? 1600 : 2600;
+    return Math.min(desiredCount, cap);
+  }
+
   private applySettings(settings: GameSettings): void {
     this.settings = settings;
     this.sound.setMasterVolume(settings.masterVolume);
     this.player?.setSensitivityMultiplier(settings.mouseSensitivity);
     this.player?.setCameraShakeEnabled(settings.cameraShake === 'mild');
-    const maxDpr = settings.quality === 'high' ? (this.isTouchCapable ? 1.35 : 1.75) : 1.0;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, maxDpr));
+
+    if (settings.quality === 'low') {
+      this.usePostProcessing = false;
+      this.renderer.shadowMap.enabled = false;
+      this.player?.setShadowConfig(false);
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.0));
+      this.camera.far = 165;
+      this.propsCtrl?.setMaxDynamicLights(3);
+    } else if (settings.quality === 'medium') {
+      this.usePostProcessing = false;
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.type = THREE.PCFShadowMap;
+      this.player?.setShadowConfig(true, 512, 38);
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, this.isTouchCapable ? 1.0 : 1.25));
+      this.camera.far = 200;
+      this.propsCtrl?.setMaxDynamicLights(4);
+    } else {
+      this.usePostProcessing = true;
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.player?.setShadowConfig(true, 1024, 62);
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, this.isTouchCapable ? 1.25 : 1.5));
+      this.camera.far = 240;
+      this.propsCtrl?.setMaxDynamicLights(5);
+    }
+    this.camera.updateProjectionMatrix();
     this.bloomPass.strength = settings.quality === 'high' ? 0.3 : 0.14;
     this.horrorPass.enabled = settings.quality === 'high';
   }
@@ -365,11 +482,18 @@ export class GameEngine {
     this.mode = mode;
     this.difficulty = diff;
     this.spawnArea = area;
+    this.onlineMenuOpen = false;
+    this.remoteInterp.clearAll();
+    this.horrorCtrl?.setEnabled(true);
     const cfg = DIFFICULTY_CONFIG[diff];
 
     (this.scene.fog as THREE.FogExp2).density = (mode === 'oni' ? 0.017 : cfg.fogDensity) * 1.06;
     this.snow?.dispose(this.scene);
-    this.snow = new SnowSystem(this.scene, this.textures.getSnowParticleTexture(), cfg.snowCount);
+    this.snow = new SnowSystem(
+      this.scene,
+      this.textures.getSnowParticleTexture(),
+      this.getEffectiveSnowCount(cfg.snowCount)
+    );
     this.footprints?.clear();
     this.breaths?.clear();
     this.sound.setWindIntensity(diff === 'nightmare' ? 1.0 : diff === 'hard' ? 0.6 : 0.3);
@@ -378,6 +502,7 @@ export class GameEngine {
       this.scene.remove(c.mesh.group);
     }
     this.chasers = [];
+    this.nextChaserId = 1;
     for (const s of this.survivors) {
       this.scene.remove(s.mesh.group);
     }
@@ -418,7 +543,7 @@ export class GameEngine {
         const ai = new ChaserAI(en.x, en.z, this.mapData, this.navGraph, this.collision, cfg);
         const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
         this.scene.add(mesh.group);
-        this.chasers.push({ ai, mesh, stepAccum: 0 });
+        this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0 });
       }
       this.playerTrail = [{ x: spawnNode.x, z: spawnNode.z }];
       this.chaserTrails = this.chasers.map((c) => [{ x: c.ai.x, z: c.ai.z }]);
@@ -495,32 +620,51 @@ export class GameEngine {
     this.jumpscareTarget = null;
     for (const l of this.survivorLightPool) l.intensity = 0;
 
+    this.cachedLocation = null;
+    this.locationCacheTimer = 0;
     this.phase = 'playing';
     this.ui.showPlaying(this.startAddress, mode);
     this.requestPointerLock();
   }
 
   private resumeFromPause(): void {
+    if (this.mode === 'online' && this.phase === 'playing') {
+      this.onlineMenuOpen = false;
+      this.ui.showPause(false, true);
+      this.requestPointerLock();
+      return;
+    }
     if (this.phase !== 'paused') return;
     this.phase = 'playing';
-    this.ui.showPause(false);
+    this.ui.showPause(false, false);
     this.requestPointerLock();
   }
 
-  private returnToTitle(): void {
-    this.phase = 'title';
+  private clearSceneEntities(): void {
     for (const c of this.chasers) {
       this.scene.remove(c.mesh.group);
     }
     this.chasers = [];
+    this.nextChaserId = 1;
     for (const s of this.survivors) {
       this.scene.remove(s.mesh.group);
     }
     this.survivors = [];
+    this.remoteInterp.clearAll();
     this.footprints?.clear();
     this.breaths?.clear();
     for (const l of this.survivorLightPool) l.intensity = 0;
     this.sound.updateProximity(0.016, false, 999, 0, false);
+  }
+
+  private returnToTitle(): void {
+    if (this.mode === 'online') {
+      this.onlineSession.leaveRoom();
+    }
+    this.onlineMenuOpen = false;
+    this.phase = 'title';
+    this.clearSceneEntities();
+    this.horrorCtrl?.setEnabled(true);
     this.ui.showTitle();
     if (document.pointerLockElement) {
       document.exitPointerLock();
@@ -554,19 +698,24 @@ export class GameEngine {
       const locked = document.pointerLockElement === this.renderer.domElement;
       this.player?.setPointerLocked(locked);
       if (!locked && this.phase === 'playing') {
-        this.phase = 'paused';
-        this.ui.showPause(true);
+        if (this.mode === 'online') {
+          this.onlineMenuOpen = true;
+          this.ui.showPause(true, true);
+        } else {
+          this.phase = 'paused';
+          this.ui.showPause(true, false);
+        }
       }
     });
 
     document.addEventListener('mousemove', (e) => {
-      if (this.phase === 'playing') {
+      if (this.phase === 'playing' && !this.onlineMenuOpen) {
         this.player.handleMouseMove(e.movementX, e.movementY, this.isDraggingLook);
       }
     });
 
     this.renderer.domElement.addEventListener('mousedown', () => {
-      if (this.phase === 'playing' && document.pointerLockElement !== this.renderer.domElement) {
+      if (this.phase === 'playing' && !this.onlineMenuOpen && document.pointerLockElement !== this.renderer.domElement) {
         this.isDraggingLook = true;
       }
     });
@@ -578,8 +727,18 @@ export class GameEngine {
     window.addEventListener('keydown', (e) => {
       if (e.code === 'KeyP' || e.code === 'Escape') {
         if (this.phase === 'playing') {
+          if (this.mode === 'online') {
+            this.onlineMenuOpen = !this.onlineMenuOpen;
+            this.ui.showPause(this.onlineMenuOpen, true);
+            if (this.onlineMenuOpen && document.pointerLockElement) {
+              document.exitPointerLock();
+            } else if (!this.onlineMenuOpen) {
+              this.requestPointerLock();
+            }
+            return;
+          }
           this.phase = 'paused';
-          this.ui.showPause(true);
+          this.ui.showPause(true, false);
           if (document.pointerLockElement) {
             document.exitPointerLock();
           }
@@ -590,7 +749,7 @@ export class GameEngine {
           return;
         }
       }
-      if (this.phase === 'playing') {
+      if (this.phase === 'playing' && !this.onlineMenuOpen) {
         if (e.code === 'KeyM') {
           this.ui.cycleMapMode();
         }
@@ -606,7 +765,7 @@ export class GameEngine {
 
     this.renderer.domElement.addEventListener('click', () => {
       if (this.phase === 'playing' || this.phase === 'paused') {
-        if (this.phase === 'paused') this.resumeFromPause();
+        if (this.phase === 'paused' || this.onlineMenuOpen) this.resumeFromPause();
         else this.requestPointerLock();
       }
     });
@@ -624,12 +783,20 @@ export class GameEngine {
     };
   }
 
+  private renderScene(): void {
+    if (this.usePostProcessing) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
   private loop(now: number): void {
     requestAnimationFrame((t) => this.loop(t));
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
     this.lastTime = now;
 
-    if (this.phase === 'title') {
+    if (this.phase === 'title' || this.phase === 'online_lobby') {
       this.titleAngle += dt * 0.12;
       const goal = this.mapData.getGoalPosition();
       const camX = goal.x + Math.cos(this.titleAngle) * 34;
@@ -641,21 +808,47 @@ export class GameEngine {
       this.propsCtrl.updateAnimatedProps(now * 0.001);
       this.stationCtrl.update(dt);
       this.snow?.update(dt, camX, goal.y + 6, camZ, 0.9);
-      this.composer.render();
+      this.renderScene();
       return;
     }
 
     if (this.phase === 'playing') {
-      this.updatePlaying(dt);
+      if (this.mode === 'online') {
+        this.updatePlayingOnline(dt);
+      } else {
+        this.updatePlaying(dt);
+      }
     } else if (this.phase === 'jumpscare') {
       this.updateJumpscare(dt);
     }
 
     this.skyDome?.position.copy(this.camera.position);
-    this.composer.render();
+    this.renderScene();
+  }
+
+  private getCachedLocation(dt: number): LocationContext {
+    this.locationCacheTimer -= dt;
+    if (!this.cachedLocation || this.locationCacheTimer <= 0) {
+      this.locationCacheTimer = 0.25;
+      this.cachedLocation = this.mapData.getLocationContext(this.player.x, this.player.z);
+    }
+    return this.cachedLocation;
   }
 
   private handleFlashStrobe(): void {
+    if (this.mode === 'online') {
+      if (this.onlineLocalRole !== 'survivor' || this.phase !== 'playing') return;
+      this.sound.playFlashStrobe();
+      this.ui.triggerScreenFlash();
+      this.player.triggerCameraShake(0.028, 0.18);
+      if (this.onlineSession.getSnapshot().isHost) {
+        this.executeOnlineFlashStrobe(this.player.x, this.player.y, this.player.z, this.player.yaw, true);
+      } else {
+        this.onlineSession.send({ t: 'skill_req', kind: 'flash' });
+      }
+      return;
+    }
+
     this.sound.playFlashStrobe();
     this.ui.triggerScreenFlash();
     this.player.triggerCameraShake(0.028, 0.18);
@@ -695,7 +888,21 @@ export class GameEngine {
   }
 
   private handleOniTeleport(): void {
-    if (this.mode !== 'oni' || this.phase !== 'playing') return;
+    if (this.phase !== 'playing') return;
+    if (this.mode === 'online') {
+      if (this.onlineLocalRole !== 'oni') return;
+      if (this.oniTeleportCooldown > 0) {
+        this.ui.showChaseToast(`空間跳躍準備中（あと${Math.ceil(this.oniTeleportCooldown)}秒）`, 'flash', 1.3);
+        return;
+      }
+      if (this.onlineSession.getSnapshot().isHost) {
+        this.executeOnlineTeleport(true);
+      } else {
+        this.onlineSession.send({ t: 'skill_req', kind: 'oni_teleport' });
+      }
+      return;
+    }
+    if (this.mode !== 'oni') return;
     if (this.oniTeleportCooldown > 0) {
       this.ui.showChaseToast(`空間跳躍準備中（あと${Math.ceil(this.oniTeleportCooldown)}秒）`, 'flash', 1.3);
       return;
@@ -752,7 +959,21 @@ export class GameEngine {
   }
 
   private handleOniSensePulse(): void {
-    if (this.mode !== 'oni' || this.phase !== 'playing') return;
+    if (this.phase !== 'playing') return;
+    if (this.mode === 'online') {
+      if (this.onlineLocalRole !== 'oni') return;
+      if (this.oniPulseCooldown > 0) {
+        this.ui.showChaseToast(`気配パルス準備中（あと${Math.ceil(this.oniPulseCooldown)}秒）`, 'flash', 1.3);
+        return;
+      }
+      if (this.onlineSession.getSnapshot().isHost) {
+        this.executeOnlinePulse(true);
+      } else {
+        this.onlineSession.send({ t: 'skill_req', kind: 'oni_pulse' });
+      }
+      return;
+    }
+    if (this.mode !== 'oni') return;
     if (this.oniPulseCooldown > 0) {
       this.ui.showChaseToast(`気配パルス準備中（あと${Math.ceil(this.oniPulseCooldown)}秒）`, 'flash', 1.3);
       return;
@@ -764,7 +985,40 @@ export class GameEngine {
   }
 
   private handleOniBeam(): void {
-    if (this.mode !== 'oni' || this.phase !== 'playing') return;
+    if (this.phase !== 'playing') return;
+    if (this.mode === 'online') {
+      if (this.onlineLocalRole !== 'oni') return;
+      if (this.oniLevel < 2) {
+        this.ui.showChaseToast('呪縛ビームは 感染Lv.2（1人捕獲）で解放されます', 'flash', 2.0);
+        return;
+      }
+      if (this.oniBeamCooldown > 0) {
+        this.ui.showChaseToast(`ビーム再充填中（あと${Math.ceil(this.oniBeamCooldown)}秒）`, 'flash', 1.3);
+        return;
+      }
+      const ox = this.player.x;
+      const oy = this.player.y + 1.85;
+      const oz = this.player.z;
+      const dirX = -Math.sin(this.player.yaw) * Math.cos(this.player.pitch);
+      const dirY = Math.sin(this.player.pitch);
+      const dirZ = -Math.cos(this.player.yaw) * Math.cos(this.player.pitch);
+      if (this.onlineSession.getSnapshot().isHost) {
+        this.executeOnlineBeam(ox, oy, oz, dirX, dirY, dirZ, true);
+      } else {
+        this.onlineSession.send({
+          t: 'skill_req',
+          kind: 'oni_beam',
+          ox: round2(ox),
+          oy: round2(oy),
+          oz: round2(oz),
+          dx: round2(dirX),
+          dy: round2(dirY),
+          dz: round2(dirZ),
+        });
+      }
+      return;
+    }
+    if (this.mode !== 'oni') return;
     if (this.oniLevel < 2) {
       this.ui.showChaseToast('呪縛ビームは 感染Lv.2（1人捕獲）で解放されます', 'flash', 2.0);
       return;
@@ -822,7 +1076,17 @@ export class GameEngine {
   }
 
   private handleOniOrderCycle(): void {
-    if (this.mode !== 'oni' || this.phase !== 'playing') return;
+    if (this.phase !== 'playing') return;
+    if (this.mode === 'online') {
+      if (this.onlineLocalRole !== 'oni') return;
+      if (this.onlineSession.getSnapshot().isHost) {
+        this.executeOnlineOrderCycle(true);
+      } else {
+        this.onlineSession.send({ t: 'skill_req', kind: 'oni_order' });
+      }
+      return;
+    }
+    if (this.mode !== 'oni') return;
     this.oniOrder =
       this.oniOrder === 'hunt' ? 'defend_station' : this.oniOrder === 'defend_station' ? 'regroup' : 'hunt';
     this.allyOrderTimer = 0;
@@ -868,25 +1132,50 @@ export class GameEngine {
     const ai = new ChaserAI(s.x, s.z, this.mapData, this.navGraph, this.collision, oniCfg);
     const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
     this.scene.add(mesh.group);
-    this.chasers.push({ ai, mesh, stepAccum: 0 });
+    this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0 });
     this.chaserTrails.push([{ x: s.x, z: s.z }]);
     this.sound.playInfectionConvert();
 
     const prevLevel = this.oniLevel;
     this.oniLevel = 1 + this.infectedCount;
-    this.player.setOniSpeedMultiplier(Math.min(1.18, 1 + (this.oniLevel - 1) * 0.045));
+    if (this.mode !== 'online' || this.onlineLocalRole === 'oni') {
+      this.player.setOniSpeedMultiplier(Math.min(1.18, 1 + (this.oniLevel - 1) * 0.045));
+    }
     if (this.oniLevel > prevLevel) {
       this.sound.playOniLevelUp();
       if (this.oniLevel === 2) {
-        this.ui.showChaseToast('感染Lv.2 到達！[F] 呪縛ビーム解放！', 'danger', 2.9);
+        const msg =
+          this.mode === 'online'
+            ? '感染Lv.2 到達！鬼の [F] 呪縛ビーム解放！'
+            : '感染Lv.2 到達！[F] 呪縛ビーム解放！';
+        if (this.mode !== 'online' || this.onlineLocalRole === 'oni') {
+          this.ui.showChaseToast(msg, 'danger', 2.9);
+        }
+        if (this.mode === 'online' && this.onlineLocalRole === 'survivor') {
+          this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'danger', msg });
+        }
         return;
       }
       if (this.oniLevel === 4) {
-        this.ui.showChaseToast('感染Lv.4 覚醒！[F] ビームが直撃即感染に進化！', 'danger', 3.1);
+        const msg =
+          this.mode === 'online'
+            ? '感染Lv.4 覚醒！[F] ビーム強化（AI即感染／人間4秒拘束）！'
+            : '感染Lv.4 覚醒！[F] ビームが直撃即感染に進化！';
+        if (this.mode !== 'online' || this.onlineLocalRole === 'oni') {
+          this.ui.showChaseToast(msg, 'danger', 3.1);
+        }
+        if (this.mode === 'online' && this.onlineLocalRole === 'survivor') {
+          this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'danger', msg });
+        }
         return;
       }
     }
-    this.ui.showChaseToast(toastMsg, 'safe', 2.6);
+    if (this.mode !== 'online' || this.onlineLocalRole === 'oni') {
+      this.ui.showChaseToast(toastMsg, 'safe', 2.6);
+    }
+    if (this.mode === 'online' && this.onlineLocalRole === 'survivor') {
+      this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'safe', msg: toastMsg });
+    }
   }
 
   private updatePlaying(dt: number): void {
@@ -1102,7 +1391,7 @@ export class GameEngine {
     }
 
     const nearbyHide = this.mode === 'escape' && !this.player.hidingSpot ? this.player.getNearestHidingSpot(3.0) : null;
-    const location = this.mapData.getLocationContext(this.player.x, this.player.z);
+    const location = this.getCachedLocation(dt);
     const activeSurvivors = this.survivors.filter((s) => s.ai.isActive());
     let nearestStationDist = 999;
     if (this.mode === 'oni') {
@@ -1343,6 +1632,23 @@ export class GameEngine {
 
   private updateJumpscare(dt: number): void {
     this.jumpscareTimer -= dt;
+    if (this.mode === 'online' && this.onlineJumpscarePos) {
+      const c = this.onlineJumpscarePos;
+      const fx = Math.sin(c.yaw);
+      const fz = Math.cos(c.yaw);
+      const shakeX = (Math.random() - 0.5) * 0.14;
+      const shakeY = (Math.random() - 0.5) * 0.14;
+      this.camera.position.set(c.x + fx * 1.15 + shakeX, c.y + 2.4 + shakeY, c.z + fz * 1.15);
+      this.camera.lookAt(c.x, c.y + 2.44, c.z);
+      if (this.jumpscareTimer <= 0 && this.pendingOnlineResult) {
+        const res = this.pendingOnlineResult;
+        this.pendingOnlineResult = null;
+        this.onlineJumpscarePos = null;
+        this.presentOnlineResult(res);
+      }
+      return;
+    }
+
     if (this.jumpscareTarget) {
       const c = this.jumpscareTarget;
       const fx = Math.sin(c.yaw);
@@ -1415,6 +1721,1393 @@ export class GameEngine {
         escapedCount: this.mode === 'oni' ? this.escapedCount : undefined,
         eventMarkers: this.eventMarkers,
         newlyUnlocked,
+      },
+      this.mapData
+    );
+  }
+
+  // =========================================================================
+  // オンライン対戦（1vs1 + 増え鬼AI）
+  // =========================================================================
+
+  private async handleOnlineCreateRoom(nickname: string): Promise<void> {
+    this.phase = 'online_lobby';
+    await this.onlineSession.createRoom(nickname, this.onlineConfig);
+  }
+
+  private async handleOnlineJoinRoom(roomCode: string, nickname: string): Promise<void> {
+    this.phase = 'online_lobby';
+    await this.onlineSession.joinRoom(roomCode, nickname);
+  }
+
+  private handleOnlineLeaveRoom(): void {
+    this.onlineSession.leaveRoom();
+    this.onlineMenuOpen = false;
+    this.phase = 'title';
+    this.clearSceneEntities();
+    this.horrorCtrl?.setEnabled(true);
+    this.ui.showTitle();
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+  }
+
+  private handleOnlineReturnLobby(): void {
+    const snap = this.onlineSession.getSnapshot();
+    if (snap.isHost) {
+      this.onlineSession.send({ t: 'return_lobby' });
+      this.onlineSession.setPhase('lobby');
+    }
+    this.onlineMenuOpen = false;
+    this.phase = 'online_lobby';
+    this.clearSceneEntities();
+    this.horrorCtrl?.setEnabled(true);
+    this.ui.showOnlineLobby(this.onlineSession.getSnapshot());
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+  }
+
+  private handleOnlineDisconnect(reason: string): void {
+    this.onlineMenuOpen = false;
+    this.clearSceneEntities();
+    this.horrorCtrl?.setEnabled(true);
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+    if (this.onlineSession.getSnapshot().isHost) {
+      this.phase = 'online_lobby';
+      this.ui.showOnlineLobby(this.onlineSession.getSnapshot());
+    } else {
+      this.phase = 'title';
+      this.ui.showTitle();
+    }
+    this.ui.showOnlineDisconnect(reason);
+  }
+
+  private startOnlineMatchAsHost(swapRoles: boolean): void {
+    const snap = this.onlineSession.getSnapshot();
+    if (!snap.isHost || !snap.peerConnected) return;
+
+    const cfg = { ...snap.config };
+    this.onlineConfig = cfg;
+    const { hostRole, guestRole } = resolveMatchRoles(cfg.roleAssignment, this.onlineHostRole, swapRoles);
+    this.onlineHostRole = hostRole;
+    this.onlineLocalRole = hostRole;
+    this.onlineOpponentName = snap.remoteName || 'ゲスト';
+
+    const goal = this.mapData.getGoalPosition();
+    const oniPool = this.mapData.getSpawnCandidates(120, 240, cfg.area === 'random' ? 'random' : cfg.area);
+    const narrowOniPool = oniPool.filter((n) => {
+      const dg = Math.hypot(n.x - goal.x, n.z - goal.z);
+      return dg >= 110 && dg <= 260;
+    });
+    const finalOniPool = narrowOniPool.length > 0 ? narrowOniPool : oniPool;
+    const oniNode = finalOniPool[Math.floor(Math.random() * finalOniPool.length)];
+    const oniYaw = Math.atan2(-(goal.x - oniNode.x), -(goal.z - oniNode.z)) + Math.PI;
+    const oniSpawn = { x: oniNode.x, z: oniNode.z, yaw: oniYaw };
+
+    const survPool = this.mapData.getSpawnCandidates(340, 840, cfg.area).filter((n) => {
+      return Math.hypot(n.x - oniNode.x, n.z - oniNode.z) >= 150;
+    });
+    const baseSurvPool =
+      survPool.length >= cfg.aiSurvivorCount + 1 ? survPool : this.mapData.getSpawnCandidates(280, 920, 'random');
+
+    const usedPositions: { x: number; z: number }[] = [];
+    const pickSpreadNode = () => {
+      const spread = baseSurvPool.filter((n) => usedPositions.every((p) => Math.hypot(n.x - p.x, n.z - p.z) >= 75));
+      const pool = spread.length > 0 ? spread : baseSurvPool;
+      const picked = pool[Math.floor(Math.random() * pool.length)];
+      usedPositions.push({ x: picked.x, z: picked.z });
+      return picked;
+    };
+
+    const humanSurvNode = pickSpreadNode();
+    const nb = humanSurvNode.neighbors.length > 0 ? this.navGraph.nodes[humanSurvNode.neighbors[0]] : null;
+    const humanSurvYaw = nb
+      ? Math.atan2(-(nb.x - humanSurvNode.x), -(nb.z - humanSurvNode.z))
+      : Math.random() * Math.PI * 2;
+    const survSpawn = { x: humanSurvNode.x, z: humanSurvNode.z, yaw: humanSurvYaw };
+
+    const hostSpawn = hostRole === 'oni' ? oniSpawn : survSpawn;
+    const guestSpawn = guestRole === 'oni' ? oniSpawn : survSpawn;
+    const survivorVariant = Math.floor(Math.random() * 8);
+    const startAddrHost = this.mapData.getAddressLabel(hostSpawn.x, hostSpawn.z);
+    const startAddrGuest = this.mapData.getAddressLabel(guestSpawn.x, guestSpawn.z);
+
+    this.prepareOnlineMatchCommon(cfg, hostRole, survivorVariant, hostSpawn, guestSpawn, startAddrHost);
+
+    // ホストのみ AI 逃走者を生成
+    this.activeSurvivorCount = Math.max(0, Math.min(8, cfg.aiSurvivorCount));
+    for (let i = 0; i < this.activeSurvivorCount; i++) {
+      const sn = pickSpreadNode();
+      const ai = new SurvivorAI(
+        i,
+        sn.x,
+        sn.z,
+        this.mapData,
+        this.navGraph,
+        this.collision,
+        this.propsCtrl.hidingSpots
+      );
+      const mesh = new SurvivorMesh(i, this.playerGltfAsset);
+      this.scene.add(mesh.group);
+      this.survivors.push({ ai, mesh, stepAccum: 0 });
+    }
+    this.survivorTrails = this.survivors.map((s) => [{ x: s.ai.x, z: s.ai.z }]);
+
+    this.onlineSession.setPhase('playing');
+    this.onlineSession.send({
+      t: 'start_match',
+      hostRole,
+      guestRole,
+      config: cfg,
+      hostSpawn,
+      guestSpawn,
+      survivorVariant,
+      startAddrHost,
+      startAddrGuest,
+    });
+  }
+
+  private prepareOnlineMatchCommon(
+    cfg: OnlineRoomConfig,
+    localRole: PlayerRole,
+    survivorVariant: number,
+    localSpawn: { x: number; z: number; yaw: number },
+    remoteSpawn: { x: number; z: number; yaw: number },
+    startAddress: string
+  ): void {
+    this.sound.init();
+    this.sound.setMasterVolume(this.settings.masterVolume);
+    this.mode = 'online';
+    this.difficulty = 'normal';
+    this.onlineConfig = { ...cfg };
+    this.onlineLocalRole = localRole;
+    this.onlineOpponentName = this.onlineSession.getSnapshot().remoteName || '相手';
+    this.onlineMenuOpen = false;
+    this.onlineMatchEnded = false;
+    this.onlineNetSyncAccum = 0;
+    this.onlineGuestNetState = null;
+    this.onlineGuestTrail = [{ x: remoteSpawn.x, z: remoteSpawn.z }];
+    this.onlineGuestStunPending = 0;
+    this.onlineGuestSnarePending = 0;
+    this.onlineGuestWarpPending = 0;
+    this.onlineJumpscarePos = null;
+    this.pendingOnlineResult = null;
+    this.cachedLocation = null;
+    this.locationCacheTimer = 0;
+
+    this.clearSceneEntities();
+    this.horrorCtrl?.setEnabled(false);
+
+    (this.scene.fog as THREE.FogExp2).density = (localRole === 'oni' ? 0.017 : 0.02) * 1.06;
+    this.snow?.dispose(this.scene);
+    this.snow = new SnowSystem(
+      this.scene,
+      this.textures.getSnowParticleTexture(),
+      this.getEffectiveSnowCount(2400)
+    );
+    this.sound.setWindIntensity(0.45);
+
+    this.player.setRole(localRole, this.chaserGltfAsset);
+    this.player.spawn(localSpawn.x, localSpawn.z, localSpawn.yaw);
+    this.prevPlayerX = localSpawn.x;
+    this.prevPlayerZ = localSpawn.z;
+    this.startAddress = startAddress;
+
+    const remoteRole: PlayerRole = localRole === 'oni' ? 'survivor' : 'oni';
+    const remoteY = this.mapData.getElevation(remoteSpawn.x, remoteSpawn.z);
+    this.remoteInterp.setupRemotePlayer(
+      remoteRole,
+      survivorVariant,
+      remoteSpawn.x,
+      remoteY,
+      remoteSpawn.z,
+      remoteSpawn.yaw
+    );
+
+    this.elapsedSec = 0;
+    this.encounters = 0;
+    this.hides = 0;
+    this.flashHits = 0;
+    this.sightBreaks = 0;
+    this.distanceMeters = 0;
+    this.cuckooTimer = 0;
+    this.trailSampleTimer = 0;
+    this.playerStepAccum = 0;
+    this.npcBreathTimer = 0;
+    this.oniTeleportCooldown = 0;
+    this.oniPulseCooldown = 0;
+    this.oniPulseActiveTimer = 0;
+    this.oniBeamCooldown = 0;
+    this.oniLevel = 1;
+    this.oniOrder = 'hunt';
+    this.allyOrderTimer = 0;
+    this.stationWarnCooldown = 0;
+    this.infectedCount = 0;
+    this.escapedCount = 0;
+    this.activeSurvivorCount = cfg.aiSurvivorCount;
+    this.playerTrail = [{ x: localSpawn.x, z: localSpawn.z }];
+    this.chaserTrails = [];
+    this.survivorTrails = [];
+    this.eventMarkers = [];
+
+    this.phase = 'playing';
+    this.ui.showPlaying(this.startAddress, 'online', localRole, cfg);
+    this.requestPointerLock();
+  }
+
+  private handleOnlineMessage(msg: OnlineMessage): void {
+    const isHost = this.onlineSession.getSnapshot().isHost;
+
+    if (msg.t === 'start_match' && !isHost) {
+      this.onlineHostRole = msg.hostRole;
+      this.prepareOnlineMatchCommon(
+        msg.config,
+        msg.guestRole,
+        msg.survivorVariant,
+        msg.guestSpawn,
+        msg.hostSpawn,
+        msg.startAddrGuest
+      );
+      return;
+    }
+
+    if (msg.t === 'return_lobby' && !isHost) {
+      this.onlineMenuOpen = false;
+      this.phase = 'online_lobby';
+      this.clearSceneEntities();
+      this.horrorCtrl?.setEnabled(true);
+      this.ui.showOnlineLobby(this.onlineSession.getSnapshot());
+      if (document.pointerLockElement) {
+        document.exitPointerLock();
+      }
+      return;
+    }
+
+    if (msg.t === 'guest_state' && isHost && this.phase === 'playing') {
+      this.onlineGuestNetState = msg.p;
+      this.remoteInterp.pushRemotePlayerState(msg.p);
+      return;
+    }
+
+    if (msg.t === 'world_snap' && !isHost && this.phase === 'playing') {
+      this.elapsedSec = msg.el;
+      this.oniLevel = msg.oniLv;
+      this.oniOrder = msg.oniOrd;
+      this.oniPulseActiveTimer = msg.pulseRem;
+      this.oniTeleportCooldown = msg.tpCd;
+      this.oniPulseCooldown = msg.pulseCd;
+      this.oniBeamCooldown = msg.beamCd;
+      this.infectedCount = msg.inf;
+      this.escapedCount = msg.esc;
+
+      if (this.onlineLocalRole === 'oni') {
+        this.player.setOniSpeedMultiplier(Math.min(1.18, 1 + (this.oniLevel - 1) * 0.045));
+      }
+      if (msg.gStun > 0) this.player.applyStun(msg.gStun);
+      if (msg.gSnare > 0) this.player.applySnare(msg.gSnare);
+      if (msg.gWarp > 0) this.player.applyWarpLock(msg.gWarp);
+
+      this.remoteInterp.pushRemotePlayerState(msg.host);
+      this.remoteInterp.pushAiSnapshots(msg.survs, msg.chasers);
+      return;
+    }
+
+    if (msg.t === 'skill_req' && isHost && this.phase === 'playing') {
+      this.handleGuestSkillRequest(msg);
+      return;
+    }
+
+    if (msg.t === 'skill_fx' && this.phase === 'playing') {
+      this.applySkillFx(msg);
+      return;
+    }
+
+    if (msg.t === 'match_end' && !isHost) {
+      if (this.onlineMatchEnded) return;
+      this.onlineMatchEnded = true;
+      this.onlineMenuOpen = false;
+      this.ui.showPause(false, true);
+
+      if (msg.winner === 'oni' && this.onlineLocalRole === 'survivor') {
+        const remote = this.remoteInterp.getRemotePosition();
+        this.onlineJumpscarePos = { x: remote.x, y: remote.y, z: remote.z, yaw: remote.yaw };
+        this.pendingOnlineResult = msg;
+        this.phase = 'jumpscare';
+        this.jumpscareTimer = 0.85;
+        this.sound.playJumpscare();
+        if (document.pointerLockElement) document.exitPointerLock();
+      } else {
+        this.presentOnlineResult(msg);
+      }
+    }
+  }
+
+  private handleGuestSkillRequest(req: SkillReqMessage): void {
+    const g = this.onlineGuestNetState;
+    if (!g) return;
+
+    if (req.kind === 'flash' && this.onlineHostRole === 'oni') {
+      this.executeOnlineFlashStrobe(g.x, g.y, g.z, g.yaw, false);
+    } else if (req.kind === 'oni_teleport' && this.onlineHostRole === 'survivor') {
+      this.executeOnlineTeleport(false);
+    } else if (req.kind === 'oni_pulse' && this.onlineHostRole === 'survivor') {
+      this.executeOnlinePulse(false);
+    } else if (req.kind === 'oni_beam' && this.onlineHostRole === 'survivor') {
+      if (req.ox !== undefined && req.oy !== undefined && req.oz !== undefined && req.dx !== undefined && req.dy !== undefined && req.dz !== undefined) {
+        this.executeOnlineBeam(req.ox, req.oy, req.oz, req.dx, req.dy, req.dz, false);
+      }
+    } else if (req.kind === 'oni_order' && this.onlineHostRole === 'survivor') {
+      this.executeOnlineOrderCycle(false);
+    }
+  }
+
+  private sendSkillFx(fx: SkillFxMessage): void {
+    this.onlineSession.send(fx);
+  }
+
+  private applySkillFx(fx: SkillFxMessage): void {
+    if (fx.kind === 'beam' && fx.ox !== undefined && fx.ex !== undefined) {
+      this.oniBeamEffect?.fire(
+        new THREE.Vector3(fx.ox, fx.oy ?? 0, fx.oz ?? 0),
+        new THREE.Vector3(fx.ex, fx.ey ?? 0, fx.ez ?? 0),
+        Boolean(fx.awakened)
+      );
+      this.sound.playOniBeam(Boolean(fx.awakened));
+    } else if (fx.kind === 'flash') {
+      this.sound.playFlashStrobe();
+      this.ui.triggerScreenFlash();
+    } else if (fx.kind === 'teleport_exec' && fx.ox !== undefined && fx.oz !== undefined) {
+      if (this.onlineLocalRole === 'oni') {
+        this.player.teleportTo(fx.ox, fx.oz, fx.yaw);
+        this.player.applyWarpLock(fx.dur ?? 1.5);
+        this.prevPlayerX = fx.ox;
+        this.prevPlayerZ = fx.oz;
+        this.sound.playOniTeleport();
+        this.ui.triggerScreenFlash();
+      }
+    } else if (fx.kind === 'warp_alert') {
+      if (this.onlineLocalRole === 'survivor') {
+        this.sound.playOniTeleport();
+        this.ui.showChaseToast('空間跳躍の気配！近くに鬼が現れた！', 'danger', 2.6);
+      }
+    } else if (fx.kind === 'stun') {
+      if (this.onlineLocalRole === 'oni') {
+        this.player.applyStun(fx.dur ?? 2.4);
+        this.ui.triggerScreenFlash();
+        this.sound.playChaserStunned();
+        this.ui.showChaseToast('逃走者の閃光を浴びた！少しひるんでいる…', 'flash', 2.2);
+      }
+    } else if (fx.kind === 'snare') {
+      if (this.onlineLocalRole === 'survivor') {
+        this.player.applySnare(fx.dur ?? 3.5);
+        this.ui.triggerScreenFlash();
+        this.ui.showChaseToast(`呪縛ビーム直撃！${(fx.dur ?? 3.5).toFixed(1)}秒間 足止め＆隠れ解除！`, 'danger', 2.6);
+      }
+    } else if (fx.kind === 'infect_ai') {
+      this.sound.playInfectionConvert();
+    } else if (fx.kind === 'toast' && fx.msg) {
+      if (
+        fx.target === 'all' ||
+        (fx.target === 'oni' && this.onlineLocalRole === 'oni') ||
+        (fx.target === 'survivor' && this.onlineLocalRole === 'survivor')
+      ) {
+        this.ui.showChaseToast(fx.msg, fx.tone ?? 'safe', fx.dur ?? 2.4);
+      }
+    }
+  }
+
+  private getOnlineHumanPositions(): {
+    oni: { x: number; y: number; z: number; yaw: number };
+    survivor: { x: number; y: number; z: number; yaw: number; hidden: boolean; crouching: boolean; flashlightOn: boolean; noiseLevel: number };
+  } {
+    const g = this.onlineGuestNetState;
+    if (this.onlineHostRole === 'oni') {
+      return {
+        oni: { x: this.player.x, y: this.player.y, z: this.player.z, yaw: this.player.yaw },
+        survivor: g
+          ? {
+              x: g.x,
+              y: g.y,
+              z: g.z,
+              yaw: g.yaw,
+              hidden: g.hd === 1,
+              crouching: g.cr === 1,
+              flashlightOn: g.fl === 1,
+              noiseLevel: g.spd > 4.6 ? 1.0 : g.spd > 0.8 ? 0.45 : 0.05,
+            }
+          : { x: 9999, y: 0, z: 9999, yaw: 0, hidden: false, crouching: false, flashlightOn: false, noiseLevel: 0 },
+      };
+    }
+    return {
+      oni: g
+        ? { x: g.x, y: g.y, z: g.z, yaw: g.yaw }
+        : { x: 9999, y: 0, z: 9999, yaw: 0 },
+      survivor: {
+        x: this.player.x,
+        y: this.player.y,
+        z: this.player.z,
+        yaw: this.player.yaw,
+        hidden: Boolean(this.player.hidingSpot),
+        crouching: this.player.isCrouching,
+        flashlightOn: this.player.flashlightOn,
+        noiseLevel: this.player.noiseLevel,
+      },
+    };
+  }
+
+  private executeOnlineFlashStrobe(sx: number, sy: number, sz: number, syaw: number, byHost: boolean): void {
+    const fwdX = -Math.sin(syaw);
+    const fwdZ = -Math.cos(syaw);
+    let hitAny = false;
+
+    for (const c of this.chasers) {
+      const dx = c.ai.x - sx;
+      const dz = c.ai.z - sz;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 19 || dist < 0.1) continue;
+      const dot = (dx * fwdX + dz * fwdZ) / dist;
+      if (dot < 0.3) continue;
+      if (this.collision.hasLineOfSight(sx, sy + 1.5, sz, c.ai.x, c.ai.y + 2.1, c.ai.z)) {
+        c.ai.applyStun(2.6);
+        hitAny = true;
+      }
+    }
+
+    const { oni } = this.getOnlineHumanPositions();
+    const odx = oni.x - sx;
+    const odz = oni.z - sz;
+    const odist = Math.hypot(odx, odz);
+    if (odist <= 19 && odist >= 0.1) {
+      const dot = (odx * fwdX + odz * fwdZ) / odist;
+      if (dot >= 0.3 && this.collision.hasLineOfSight(sx, sy + 1.5, sz, oni.x, oni.y + 2.1, oni.z)) {
+        hitAny = true;
+        if (this.onlineHostRole === 'oni') {
+          this.player.applyStun(2.4);
+          this.ui.triggerScreenFlash();
+          this.sound.playChaserStunned();
+          this.ui.showChaseToast('逃走者の閃光を浴びた！少しひるんでいる…', 'flash', 2.2);
+        } else {
+          this.onlineGuestStunPending = Math.max(this.onlineGuestStunPending, 2.4);
+          this.sendSkillFx({ t: 'skill_fx', kind: 'stun', dur: 2.4 });
+        }
+      }
+    }
+
+    if (!byHost) {
+      this.sendSkillFx({ t: 'skill_fx', kind: 'flash' });
+    }
+    if (hitAny) {
+      this.flashHits++;
+      this.sound.playChaserStunned();
+      const msg = '閃光ヒット！鬼がひるんだ！今のうちに距離を取れ！';
+      if (byHost) this.ui.showChaseToast(msg, 'flash', 2.4);
+      else this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'survivor', tone: 'flash', msg });
+    } else {
+      const msg = '閃光を発動！（鬼に届かなかった）';
+      if (byHost) this.ui.showChaseToast(msg, 'flash', 1.4);
+      else this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'survivor', tone: 'flash', msg });
+    }
+  }
+
+  private executeOnlineTeleport(byHost: boolean): void {
+    if (this.oniTeleportCooldown > 0) return;
+    const { survivor } = this.getOnlineHumanPositions();
+    const goal = this.stationCtrl.goalPosition;
+
+    const candidates: { x: number; z: number; yaw: number; hidden: boolean }[] = this.survivors
+      .filter((s) => s.ai.isActive())
+      .map((s) => ({ x: s.ai.x, z: s.ai.z, yaw: s.ai.yaw, hidden: s.ai.isHidden() }));
+    candidates.push({
+      x: survivor.x,
+      z: survivor.z,
+      yaw: survivor.yaw + Math.PI,
+      hidden: survivor.hidden,
+    });
+
+    const nonHidden = candidates.filter((c) => !c.hidden);
+    const pool = nonHidden.length > 0 ? nonHidden : candidates;
+    if (pool.length === 0) return;
+
+    pool.sort((a, b) => Math.hypot(a.x - goal.x, a.z - goal.z) - Math.hypot(b.x - goal.x, b.z - goal.z));
+    const target = pool[0];
+    const targetFwdX = Math.sin(target.yaw);
+    const targetFwdZ = Math.cos(target.yaw);
+
+    let bestNode = this.navGraph.nodes[this.navGraph.findNearestNode(target.x, target.z)];
+    let bestScore = -Infinity;
+    for (const n of this.navGraph.nodes) {
+      const d = Math.hypot(n.x - target.x, n.z - target.z);
+      if (d < 55 || d > 80) continue;
+      if (Math.hypot(n.x - goal.x, n.z - goal.z) < 24) continue;
+      const dx = (n.x - target.x) / (d || 1);
+      const dz = (n.z - target.z) / (d || 1);
+      const inFrontDot = dx * targetFwdX + dz * targetFwdZ;
+      const distScore = 1 - Math.abs(d - 66) / 30;
+      const blindSpotScore = inFrontDot < 0.25 ? 1.5 : 0.2;
+      const score = distScore + blindSpotScore;
+      if (score > bestScore) {
+        bestScore = score;
+        bestNode = n;
+      }
+    }
+
+    const facingYaw = Math.atan2(-(target.x - bestNode.x), -(target.z - bestNode.z));
+    this.oniTeleportCooldown = Math.max(29, 35 - (this.oniLevel - 1) * 1.2);
+
+    if (byHost) {
+      this.player.teleportTo(bestNode.x, bestNode.z, facingYaw);
+      this.player.applyWarpLock(1.5);
+      this.prevPlayerX = bestNode.x;
+      this.prevPlayerZ = bestNode.z;
+      this.sound.playOniTeleport();
+      this.ui.triggerScreenFlash();
+      this.ui.showChaseToast('空間跳躍！1.5秒後に移動可能！', 'flash', 2.4);
+    } else {
+      this.onlineGuestWarpPending = Math.max(this.onlineGuestWarpPending, 1.5);
+      this.sendSkillFx({
+        t: 'skill_fx',
+        kind: 'teleport_exec',
+        ox: round2(bestNode.x),
+        oz: round2(bestNode.z),
+        yaw: round2(facingYaw),
+        dur: 1.5,
+      });
+      this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'flash', msg: '空間跳躍！1.5秒後に移動可能！' });
+    }
+
+    for (const s of this.survivors) {
+      if (s.ai.isActive() && Math.hypot(s.ai.x - bestNode.x, s.ai.z - bestNode.z) < 95) {
+        s.ai.notifyWarpAlert(bestNode.x, bestNode.z);
+      }
+    }
+    if (Math.hypot(survivor.x - bestNode.x, survivor.z - bestNode.z) < 95) {
+      if (this.onlineHostRole === 'survivor') {
+        this.sound.playOniTeleport();
+        this.ui.showChaseToast('空間跳躍の気配！近くに鬼が現れた！', 'danger', 2.6);
+      } else {
+        this.sendSkillFx({ t: 'skill_fx', kind: 'warp_alert' });
+      }
+    }
+  }
+
+  private executeOnlinePulse(byHost: boolean): void {
+    if (this.oniPulseCooldown > 0) return;
+    this.oniPulseCooldown = Math.max(7.5, 10 - (this.oniLevel - 1) * 0.5);
+    this.oniPulseActiveTimer = Math.min(8.5, 6.0 + (this.oniLevel - 1) * 0.5);
+    const msg = '気配パルス発動！（物陰の完全隠密は反応しない）';
+    if (byHost) {
+      this.sound.playOniPulse();
+      this.ui.showChaseToast(msg, 'danger', 2.4);
+    } else {
+      this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'danger', msg });
+    }
+  }
+
+  private executeOnlineBeam(
+    ox: number,
+    oy: number,
+    oz: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number,
+    byHost: boolean
+  ): void {
+    if (this.oniLevel < 2 || this.oniBeamCooldown > 0) return;
+    const awakened = this.oniLevel >= 4;
+    const beamRange = awakened ? 60 : 46;
+    const wallDist = this.collision.raycastDistance(ox, oy, oz, dirX, dirY, dirZ, beamRange);
+
+    let hitAi: { ai: SurvivorAI; mesh: SurvivorMesh; stepAccum: number } | null = null;
+    let hitHuman = false;
+    let hitProj = wallDist;
+
+    for (const entry of this.survivors) {
+      if (!entry.ai.isActive()) continue;
+      const vx = entry.ai.x - ox;
+      const vy = entry.ai.y + 1.15 - oy;
+      const vz = entry.ai.z - oz;
+      const proj = vx * dirX + vy * dirY + vz * dirZ;
+      if (proj <= 0.5 || proj > wallDist + 0.6) continue;
+      const perp = Math.hypot(vx - dirX * proj, vy - dirY * proj, vz - dirZ * proj);
+      if (perp < 1.35 && proj < hitProj) {
+        hitProj = proj;
+        hitAi = entry;
+        hitHuman = false;
+      }
+    }
+
+    const { survivor } = this.getOnlineHumanPositions();
+    {
+      const vx = survivor.x - ox;
+      const vy = survivor.y + 1.15 - oy;
+      const vz = survivor.z - oz;
+      const proj = vx * dirX + vy * dirY + vz * dirZ;
+      if (proj > 0.5 && proj <= wallDist + 0.6) {
+        const perp = Math.hypot(vx - dirX * proj, vy - dirY * proj, vz - dirZ * proj);
+        if (perp < 1.35 && proj < hitProj) {
+          hitProj = proj;
+          hitAi = null;
+          hitHuman = true;
+        }
+      }
+    }
+
+    const ex = ox + dirX * hitProj;
+    const ey = oy + dirY * hitProj;
+    const ez = oz + dirZ * hitProj;
+    this.oniBeamEffect?.fire(new THREE.Vector3(ox, oy, oz), new THREE.Vector3(ex, ey, ez), awakened);
+    this.sound.playOniBeam(awakened);
+    this.oniBeamCooldown = awakened ? 12 : 14;
+
+    this.sendSkillFx({
+      t: 'skill_fx',
+      kind: 'beam',
+      ox: round2(ox),
+      oy: round2(oy),
+      oz: round2(oz),
+      ex: round2(ex),
+      ey: round2(ey),
+      ez: round2(ez),
+      awakened,
+    });
+
+    if (hitHuman) {
+      const snareSec = computeOniBeamHumanSnareSec(this.oniLevel);
+      if (this.onlineHostRole === 'survivor') {
+        this.player.applySnare(snareSec);
+        this.ui.triggerScreenFlash();
+        this.ui.showChaseToast(`呪縛ビーム直撃！${snareSec.toFixed(1)}秒間 足止め＆隠れ解除！`, 'danger', 2.6);
+      } else {
+        this.onlineGuestSnarePending = Math.max(this.onlineGuestSnarePending, snareSec);
+        this.sendSkillFx({ t: 'skill_fx', kind: 'snare', dur: snareSec });
+      }
+      const oniMsg = awakened
+        ? `覚醒ビームが逃走者に直撃！${snareSec.toFixed(1)}秒間 強足止め＆隠れ解除！`
+        : `呪縛ビーム命中！${snareSec.toFixed(1)}秒間 足止め＆隠れ解除！`;
+      if (byHost) this.ui.showChaseToast(oniMsg, 'danger', 2.5);
+      else this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'danger', msg: oniMsg });
+      return;
+    }
+
+    if (hitAi) {
+      if (awakened) {
+        this.infectSurvivorEntry(hitAi, '覚醒ビーム直撃！！逃走者を即座に感染させた！');
+        this.sendSkillFx({ t: 'skill_fx', kind: 'infect_ai' });
+      } else {
+        hitAi.ai.applySnare(3.5);
+        const msg = '呪縛ビーム命中！3.5秒間 足止め＆隠れ解除！';
+        if (byHost) this.ui.showChaseToast(msg, 'danger', 2.4);
+        else this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'danger', msg });
+      }
+      return;
+    }
+
+    const missMsg = awakened ? '覚醒ビーム発射！（外れた）' : '呪縛ビーム発射！（外れた）';
+    if (byHost) this.ui.showChaseToast(missMsg, 'flash', 1.5);
+    else this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'flash', msg: missMsg });
+  }
+
+  private executeOnlineOrderCycle(byHost: boolean): void {
+    this.oniOrder =
+      this.oniOrder === 'hunt' ? 'defend_station' : this.oniOrder === 'defend_station' ? 'regroup' : 'hunt';
+    this.allyOrderTimer = 0;
+
+    const { oni } = this.getOnlineHumanPositions();
+    let msg = '仲間鬼へ指示：自由包囲（索敵＆追跡）！';
+    let tone: 'safe' | 'flash' = 'safe';
+    if (this.oniOrder === 'defend_station') {
+      const goal = this.stationCtrl.goalPosition;
+      for (const c of this.chasers) {
+        if (c.ai.state !== 'CHASE' && c.ai.state !== 'BREACH_HIDE') {
+          c.ai.steerPatrolToZone(goal.x, goal.z, 12, 42);
+        }
+      }
+      msg = '仲間鬼へ指示：澄川駅周辺を封鎖せよ！';
+      tone = 'flash';
+    } else if (this.oniOrder === 'regroup') {
+      for (const c of this.chasers) {
+        if (c.ai.state !== 'CHASE' && c.ai.state !== 'BREACH_HIDE') {
+          c.ai.steerPatrolToZone(oni.x, oni.z, 8, 28);
+        }
+      }
+      msg = '仲間鬼へ指示：自分周辺へ集結せよ！';
+      tone = 'flash';
+    }
+    if (byHost) this.ui.showChaseToast(msg, tone, 2.2);
+    else this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone, msg });
+  }
+
+  private updatePlayingOnline(dt: number): void {
+    this.elapsedSec += dt;
+    if (this.oniTeleportCooldown > 0) this.oniTeleportCooldown = Math.max(0, this.oniTeleportCooldown - dt);
+    if (this.oniPulseCooldown > 0) this.oniPulseCooldown = Math.max(0, this.oniPulseCooldown - dt);
+    if (this.oniPulseActiveTimer > 0) this.oniPulseActiveTimer = Math.max(0, this.oniPulseActiveTimer - dt);
+    if (this.oniBeamCooldown > 0) this.oniBeamCooldown = Math.max(0, this.oniBeamCooldown - dt);
+    if (this.stationWarnCooldown > 0) this.stationWarnCooldown = Math.max(0, this.stationWarnCooldown - dt);
+
+    const isHost = this.onlineSession.getSnapshot().isHost;
+    const isLocalOni = this.onlineLocalRole === 'oni';
+
+    // ローカルプレイヤー近接脅威（自分が逃走者のとき相手鬼＆仲間AI鬼から計算）
+    let nearestDist = Infinity;
+    let nearestThreat: { x: number; z: number } | null = null;
+    let anyChasing = false;
+    let anyMoving = false;
+    let anyStunned = false;
+
+    if (!isLocalOni) {
+      const rp = this.remoteInterp.getRemotePosition();
+      const dRemote = Math.hypot(rp.x - this.player.x, rp.z - this.player.z);
+      if (dRemote < nearestDist) {
+        nearestDist = dRemote;
+        nearestThreat = rp;
+      }
+      if (rp.speed > 5.4) anyChasing = true;
+      if (rp.speed > 0.3) anyMoving = true;
+
+      if (isHost) {
+        for (const c of this.chasers) {
+          const d = Math.hypot(c.ai.x - this.player.x, c.ai.z - this.player.z);
+          if (d < nearestDist) {
+            nearestDist = d;
+            nearestThreat = c.ai;
+          }
+          if (c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE') anyChasing = true;
+          if (c.ai.speed > 0.3) anyMoving = true;
+          if (c.ai.stunTimer > 0) anyStunned = true;
+        }
+      } else {
+        for (const c of this.remoteInterp.getAiChaserPositions()) {
+          const d = Math.hypot(c.x - this.player.x, c.z - this.player.z);
+          if (d < nearestDist) {
+            nearestDist = d;
+            nearestThreat = c;
+          }
+          if (c.isChasing) anyChasing = true;
+          if (c.speed > 0.3) anyMoving = true;
+          if (c.isStunned) anyStunned = true;
+        }
+      }
+    }
+
+    this.player.update(dt, nearestDist, !isLocalOni);
+    const stepDelta = Math.hypot(this.player.x - this.prevPlayerX, this.player.z - this.prevPlayerZ);
+    this.distanceMeters += stepDelta;
+    this.prevPlayerX = this.player.x;
+    this.prevPlayerZ = this.player.z;
+
+    if (!this.player.hidingSpot && stepDelta > 0.001) {
+      this.playerStepAccum += stepDelta;
+      if (this.playerStepAccum >= 0.72) {
+        this.playerStepAccum = 0;
+        const moveYaw = this.player.yaw + Math.PI;
+        const stepSurf = this.mapData.isPointOnCarriageway(this.player.x, this.player.z, 0) ? 0.145 : 0.275;
+        this.footprints?.addStep(
+          this.player.x,
+          this.player.y,
+          this.player.z,
+          moveYaw,
+          !isLocalOni,
+          isLocalOni ? 1.3 : 1.0,
+          stepSurf
+        );
+      }
+    }
+
+    this.npcBreathTimer += dt;
+    const emitNpcBreath = this.npcBreathTimer >= 0.72;
+    if (emitNpcBreath) {
+      this.npcBreathTimer = 0;
+      if (!this.player.hidingSpot && this.player.viewMode === 'tps') {
+        this.breaths?.spawn(
+          this.player.x,
+          this.player.y + (isLocalOni ? 2.15 : this.player.isCrouching ? 1.0 : 1.54),
+          this.player.z,
+          -Math.sin(this.player.yaw),
+          -Math.cos(this.player.yaw)
+        );
+      }
+    }
+
+    if (isHost) {
+      this.updateOnlineHostSimulation(dt, emitNpcBreath);
+      if (this.onlineMatchEnded) return;
+    } else {
+      this.remoteInterp.update(
+        dt,
+        this.player.x,
+        this.player.z,
+        this.oniPulseActiveTimer > 0,
+        isLocalOni,
+        emitNpcBreath,
+        this.footprints,
+        this.breaths,
+        this.mapData,
+        this.survivorLightPool
+      );
+      this.onlineNetSyncAccum += dt;
+      if (this.onlineNetSyncAccum >= 0.05) {
+        this.onlineNetSyncAccum = 0;
+        this.onlineSession.send({ t: 'guest_state', p: this.buildLocalNetState() });
+      }
+    }
+
+    this.footprints?.update(dt, isLocalOni, this.oniPulseActiveTimer > 0);
+    this.breaths?.update(dt, this.camera.position.x, this.camera.position.y, this.camera.position.z);
+    this.oniBeamEffect?.update(dt);
+
+    if (!isLocalOni) {
+      this.sound.updateBreathPant(dt, this.player.stamina, this.player.isSprinting);
+      const terror = nearestDist < 34 ? Math.max(0, 1 - nearestDist / 34) : 0;
+      this.horrorPass.uniforms.uVignette.value = 0.34 + terror * 0.22;
+      let pan = 0;
+      if (nearestThreat) {
+        const rightX = Math.cos(this.player.yaw);
+        const rightZ = -Math.sin(this.player.yaw);
+        const dx = nearestThreat.x - this.player.x;
+        const dz = nearestThreat.z - this.player.z;
+        const d = Math.hypot(dx, dz) || 1;
+        pan = (dx * rightX + dz * rightZ) / d;
+      }
+      this.sound.updateProximity(dt, anyChasing, nearestDist, pan, anyMoving);
+    } else {
+      this.horrorPass.uniforms.uVignette.value = 0.24;
+      this.sound.updateProximity(dt, false, 999, 0, false);
+    }
+
+    this.propsCtrl.updateLights(this.player.x, this.player.y, this.player.z);
+    this.propsCtrl.updateAnimatedProps(this.elapsedSec);
+    this.landmarkCtrl.updateSwings(
+      this.elapsedSec,
+      dt,
+      this.player.x,
+      this.player.z,
+      this.player.yaw,
+      (vol, pan) => this.sound.playSwingCreak(vol, pan)
+    );
+    this.stationCtrl.update(dt, (lvl) => this.sound.playTrainRumble(lvl * 0.6));
+    this.snow?.update(dt, this.player.x, this.player.y, this.player.z, 1.0);
+
+    const nearbyHide = !isLocalOni && !this.player.hidingSpot ? this.player.getNearestHidingSpot(3.0) : null;
+    const location = this.getCachedLocation(dt);
+
+    const oniHud: OniHudState | undefined = isLocalOni ? this.buildOnlineOniHudState(isHost) : undefined;
+    const remainingSec =
+      this.onlineConfig.rule === 'survival' ? Math.max(0, this.onlineConfig.timeLimitSec - this.elapsedSec) : 0;
+    const onlineHud: OnlineHudState = {
+      rule: this.onlineConfig.rule,
+      remainingSec,
+      timeLimitSec: this.onlineConfig.timeLimitSec,
+      localRole: this.onlineLocalRole,
+      opponentName: this.onlineOpponentName,
+      pingMs: this.onlineSession.getSnapshot().pingMs,
+      snareTimer: this.player.snareTimer,
+    };
+
+    this.ui.updateHud(
+      dt,
+      this.player.x,
+      this.player.z,
+      this.player.yaw,
+      location,
+      this.player.stamina,
+      this.player.viewMode,
+      this.player.flashlightOn,
+      this.player.isCrouching,
+      this.player.hidingSpot ? this.player.hidingSpot.label : null,
+      nearbyHide ? nearbyHide.label : null,
+      nearestDist,
+      anyChasing,
+      this.player.flashCooldown,
+      this.player.adrenalineTimer > 0,
+      false,
+      anyStunned,
+      oniHud,
+      onlineHud
+    );
+  }
+
+  private buildLocalNetState(): PlayerNetState {
+    return {
+      x: round2(this.player.x),
+      y: round2(this.player.y),
+      z: round2(this.player.z),
+      yaw: round2(this.player.yaw),
+      spd: round2(this.player.speed),
+      cr: this.player.isCrouching ? 1 : 0,
+      fl: this.player.flashlightOn ? 1 : 0,
+      hd: this.player.hidingSpot ? 1 : 0,
+      hs: this.player.hidingSpot?.label,
+      st: this.player.oniStunTimer > 0 ? 1 : 0,
+      sn: this.player.snareTimer > 0 ? 1 : 0,
+      wl: this.player.warpLockTimer > 0 ? 1 : 0,
+    };
+  }
+
+  private buildOnlineOniHudState(isHost: boolean): OniHudState {
+    const goal = this.stationCtrl.goalPosition;
+    const rp = this.remoteInterp.getRemotePosition();
+    const survivorPositions: { x: number; z: number }[] = [];
+    let nearestStationDist = 999;
+
+    if (isHost) {
+      for (const s of this.survivors) {
+        if (!s.ai.isActive()) continue;
+        if (!s.ai.isHidden()) survivorPositions.push({ x: s.ai.x, z: s.ai.z });
+        const dg = Math.hypot(s.ai.x - goal.x, s.ai.z - goal.z);
+        if (dg < nearestStationDist) nearestStationDist = dg;
+      }
+      const humanHidden = this.onlineGuestNetState?.hd === 1;
+      if (!humanHidden) survivorPositions.push({ x: rp.x, z: rp.z });
+      const dHumanGoal = Math.hypot(rp.x - goal.x, rp.z - goal.z);
+      if (dHumanGoal < nearestStationDist) nearestStationDist = dHumanGoal;
+
+      return {
+        survivorsRemaining: this.survivors.filter((s) => s.ai.isActive()).length + 1,
+        allyCount: this.chasers.length,
+        escapedCount: this.escapedCount,
+        totalSurvivors: this.activeSurvivorCount + 1,
+        teleportCooldown: this.oniTeleportCooldown,
+        pulseCooldown: this.oniPulseCooldown,
+        pulseActiveTimer: this.oniPulseActiveTimer,
+        stunTimer: this.player.oniStunTimer,
+        oniLevel: this.oniLevel,
+        oniOrder: this.oniOrder,
+        beamUnlocked: this.oniLevel >= 2,
+        beamAwakened: this.oniLevel >= 4,
+        beamCooldown: this.oniBeamCooldown,
+        warpLockTimer: this.player.warpLockTimer,
+        nearestStationSurvivorDist: this.onlineConfig.rule === 'station' ? nearestStationDist : 999,
+        survivorPositions,
+        allyPositions: this.chasers.map((c) => ({ x: c.ai.x, z: c.ai.z })),
+        isOnlinePvP: true,
+      };
+    }
+
+    // ゲスト鬼側（スナップショットから復元した補間メッシュ群を使用）
+    const visibleSurvs = this.remoteInterp.getVisibleSurvivorPositions();
+    if (this.onlineConfig.rule === 'station') {
+      for (const sp of visibleSurvs) {
+        const dg = Math.hypot(sp.x - goal.x, sp.z - goal.z);
+        if (dg < nearestStationDist) nearestStationDist = dg;
+      }
+    }
+    const allyPos = this.remoteInterp.getAiChaserPositions().map((c) => ({ x: c.x, z: c.z }));
+    return {
+      survivorsRemaining: this.remoteInterp.getActiveAiSurvivorCount() + 1,
+      allyCount: allyPos.length,
+      escapedCount: this.escapedCount,
+      totalSurvivors: this.activeSurvivorCount + 1,
+      teleportCooldown: this.oniTeleportCooldown,
+      pulseCooldown: this.oniPulseCooldown,
+      pulseActiveTimer: this.oniPulseActiveTimer,
+      stunTimer: this.player.oniStunTimer,
+      oniLevel: this.oniLevel,
+      oniOrder: this.oniOrder,
+      beamUnlocked: this.oniLevel >= 2,
+      beamAwakened: this.oniLevel >= 4,
+      beamCooldown: this.oniBeamCooldown,
+      warpLockTimer: this.player.warpLockTimer,
+      nearestStationSurvivorDist: this.onlineConfig.rule === 'station' ? nearestStationDist : 999,
+      survivorPositions: visibleSurvs,
+      allyPositions: allyPos,
+      isOnlinePvP: true,
+    };
+  }
+
+  private updateOnlineHostSimulation(dt: number, emitNpcBreath: boolean): void {
+    const allowStationEscape = this.onlineConfig.rule === 'station';
+    const goal = this.stationCtrl.goalPosition;
+    const goalRadius = this.stationCtrl.goalRadius;
+    const { oni, survivor } = this.getOnlineHumanPositions();
+
+    this.remoteInterp.update(
+      dt,
+      this.player.x,
+      this.player.z,
+      this.oniPulseActiveTimer > 0,
+      this.onlineHostRole === 'oni',
+      emitNpcBreath,
+      this.footprints,
+      this.breaths,
+      this.mapData,
+      []
+    );
+
+    const onis = [
+      { x: oni.x, y: oni.y, z: oni.z },
+      ...this.chasers.map((c) => ({ x: c.ai.x, y: c.ai.y, z: c.ai.z })),
+    ];
+
+    // 逃走者AIのライトプール（ホストが鬼のときのみ必要）
+    const activeSurvivors = this.survivors.filter((s) => s.ai.isActive());
+    if (this.onlineLocalRole === 'oni') {
+      const distSorted = activeSurvivors
+        .map((s) => ({ s, d: Math.hypot(s.ai.x - this.player.x, s.ai.z - this.player.z) }))
+        .sort((a, b) => a.d - b.d);
+      for (let i = 0; i < this.survivorLightPool.length; i++) {
+        const l = this.survivorLightPool[i];
+        const item = distSorted[i];
+        if (item && item.s.ai.flashlightOn && item.d < 48) {
+          l.intensity = 6.5;
+          l.position.set(item.s.ai.x, item.s.ai.y + 1.48, item.s.ai.z);
+        } else {
+          l.intensity = 0;
+        }
+      }
+    }
+
+    for (const entry of this.survivors) {
+      const s = entry.ai;
+      if (!s.isActive()) continue;
+      const prevX = s.x;
+      const prevZ = s.z;
+      s.update(dt, onis, goal, goalRadius, allowStationEscape);
+
+      entry.stepAccum += Math.hypot(s.x - prevX, s.z - prevZ);
+      if (entry.stepAccum >= 0.75) {
+        entry.stepAccum = 0;
+        const surf = this.mapData.isPointOnCarriageway(s.x, s.z, 0) ? 0.145 : 0.275;
+        this.footprints?.addStep(s.x, s.y, s.z, s.yaw, true, 1.0, surf);
+      }
+      if (emitNpcBreath && Math.hypot(s.x - this.player.x, s.z - this.player.z) < 42) {
+        this.breaths?.spawn(s.x, s.y + 1.54, s.z, Math.sin(s.yaw), Math.cos(s.yaw));
+      }
+
+      if (s.justFlashedOni) {
+        this.sound.playFlashStrobe();
+        const pd = Math.hypot(s.x - oni.x, s.z - oni.z);
+        if (pd < 12) {
+          if (this.onlineHostRole === 'oni') {
+            this.player.applyStun(1.8);
+            this.ui.triggerScreenFlash();
+            this.ui.showChaseToast('逃走者が閃光で反撃してきた！', 'flash', 2.0);
+          } else {
+            this.onlineGuestStunPending = Math.max(this.onlineGuestStunPending, 1.8);
+            this.sendSkillFx({ t: 'skill_fx', kind: 'stun', dur: 1.8 });
+          }
+        }
+        for (const c of this.chasers) {
+          if (Math.hypot(c.ai.x - s.x, c.ai.z - s.z) < 14) {
+            c.ai.applyStun(2.2);
+          }
+        }
+      }
+
+      if (s.state === 'ESCAPED') {
+        this.escapedCount++;
+        this.scene.remove(entry.mesh.group);
+        this.eventMarkers.push({ x: goal.x, z: goal.z, kind: 'escape' });
+        const msg = `逃走者が澄川駅へ逃げ込んだ！（AI脱出 ${this.escapedCount}人）`;
+        if (this.onlineHostRole === 'oni') {
+          this.ui.showChaseToast(msg, 'danger', 2.4);
+        } else {
+          this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'danger', msg });
+        }
+        continue;
+      }
+
+      const catchDistOni = s.isHidden() ? 3.0 : 2.15;
+      const caughtByOniPlayer = Math.hypot(s.x - oni.x, s.z - oni.z) < catchDistOni;
+      const caughtByAlly = this.chasers.some(
+        (c) => Math.hypot(s.x - c.ai.x, s.z - c.ai.z) < (s.isHidden() ? 2.4 : 1.9)
+      );
+      if (caughtByOniPlayer || caughtByAlly) {
+        const msg = caughtByOniPlayer
+          ? 'AI逃走者を捕獲！仲間鬼が増えた！'
+          : '仲間鬼がAI逃走者を捕獲して感染させた！';
+        this.infectSurvivorEntry(entry, msg);
+        this.sendSkillFx({ t: 'skill_fx', kind: 'infect_ai' });
+        continue;
+      }
+
+      entry.mesh.update(
+        dt,
+        s.x,
+        s.y,
+        s.z,
+        s.yaw,
+        s.speed,
+        s.state === 'HIDE',
+        s.flashlightOn,
+        this.onlineLocalRole === 'oni' && this.oniPulseActiveTimer > 0 && !s.isHidden(),
+        s.snareTimer > 0
+      );
+    }
+
+    // 仲間AI鬼の更新（全アクティブAI逃走者 ＋ 人間逃走者から最寄り対象を追跡）
+    this.allyOrderTimer -= dt;
+    const applyOrderSteering = this.allyOrderTimer <= 0;
+    if (applyOrderSteering) {
+      this.allyOrderTimer = 2.6;
+    }
+
+    const humanSnap: PlayerPerceptionSnapshot = {
+      x: survivor.x,
+      y: survivor.y,
+      z: survivor.z,
+      isCrouching: survivor.crouching,
+      flashlightOn: survivor.flashlightOn,
+      noiseLevel: survivor.noiseLevel,
+      hidingSpot: survivor.hidden
+        ? {
+            id: 'online_hide',
+            x: survivor.x,
+            y: survivor.y,
+            z: survivor.z,
+            yaw: 0,
+            kind: 'garbage',
+            label: '物陰',
+          }
+        : null,
+    };
+
+    const currentActiveAi = this.survivors.filter((e) => e.ai.isActive());
+    for (const c of this.chasers) {
+      let bestSnap = humanSnap;
+      let bestD = Math.hypot(humanSnap.x - c.ai.x, humanSnap.z - c.ai.z);
+      for (const e of currentActiveAi) {
+        const d = Math.hypot(e.ai.x - c.ai.x, e.ai.z - c.ai.z);
+        if (d < bestD) {
+          bestD = d;
+          bestSnap = e.ai.toPerceptionSnapshot();
+        }
+      }
+
+      if (applyOrderSteering && c.ai.state !== 'CHASE' && c.ai.state !== 'BREACH_HIDE') {
+        if (this.oniOrder === 'defend_station') {
+          c.ai.steerPatrolToZone(goal.x, goal.z, 12, 42);
+        } else if (this.oniOrder === 'regroup') {
+          c.ai.steerPatrolToZone(oni.x, oni.z, 8, 28);
+        }
+      }
+
+      const prevX = c.ai.x;
+      const prevZ = c.ai.z;
+      c.ai.update(dt, bestSnap);
+      c.ai.caughtTriggered = false;
+      c.stepAccum += Math.hypot(c.ai.x - prevX, c.ai.z - prevZ);
+      if (c.stepAccum >= 0.92) {
+        c.stepAccum = 0;
+        this.footprints?.addStep(c.ai.x, c.ai.y, c.ai.z, c.ai.yaw, false, 1.35);
+      }
+      if (emitNpcBreath && Math.hypot(c.ai.x - this.player.x, c.ai.z - this.player.z) < 42) {
+        this.breaths?.spawn(c.ai.x, c.ai.y + 2.18, c.ai.z, Math.sin(c.ai.yaw), Math.cos(c.ai.yaw));
+      }
+      c.mesh.update(
+        dt,
+        c.ai.x,
+        c.ai.y,
+        c.ai.z,
+        c.ai.yaw,
+        c.ai.speed,
+        c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE',
+        bestSnap.x,
+        bestSnap.z,
+        c.ai.stunTimer > 0,
+        c.ai.alertPauseTimer > 0
+      );
+    }
+
+    // 軌跡記録（0.8sごと）
+    this.trailSampleTimer += dt;
+    if (this.trailSampleTimer >= 0.8) {
+      this.trailSampleTimer = 0;
+      this.playerTrail.push({ x: this.player.x, z: this.player.z });
+      if (this.onlineGuestNetState) {
+        this.onlineGuestTrail.push({ x: this.onlineGuestNetState.x, z: this.onlineGuestNetState.z });
+      }
+      this.chasers.forEach((c, idx) => {
+        this.chaserTrails[idx]?.push({ x: c.ai.x, z: c.ai.z });
+      });
+      this.survivors.forEach((s, idx) => {
+        if (s.ai.isActive()) this.survivorTrails[idx]?.push({ x: s.ai.x, z: s.ai.z });
+      });
+    }
+
+    // 人間逃走者の捕獲判定＆勝敗判定
+    const humanCatchByOni = Math.hypot(survivor.x - oni.x, survivor.z - oni.z) < (survivor.hidden ? 3.0 : 2.15);
+    const humanCatchByAlly = this.chasers.some(
+      (c) => Math.hypot(survivor.x - c.ai.x, survivor.z - c.ai.z) < (survivor.hidden ? 2.4 : 1.9)
+    );
+    const survivorCaughtBy = humanCatchByOni ? 'oni' : humanCatchByAlly ? 'ally' : null;
+    const survivorAtStation = Math.hypot(survivor.x - goal.x, survivor.z - goal.z) <= goalRadius;
+
+    const outcome = evaluateOnlineMatchOutcome({
+      rule: this.onlineConfig.rule,
+      timeLimitSec: this.onlineConfig.timeLimitSec,
+      elapsedSec: this.elapsedSec,
+      survivorCaughtBy,
+      survivorAtStation,
+      survivorHidden: survivor.hidden,
+    });
+    if (outcome) {
+      this.finishOnlineMatchAsHost(outcome.winner, outcome.reason);
+      return;
+    }
+
+    // 20Hz スナップショット送信
+    this.onlineNetSyncAccum += dt;
+    if (this.onlineNetSyncAccum >= 0.05) {
+      this.onlineNetSyncAccum = 0;
+      const survSnaps: AiSurvivorSnap[] = this.survivors
+        .filter((s) => s.ai.isActive())
+        .map((s) => ({
+          id: s.ai.id,
+          v: s.ai.id % 8,
+          x: round2(s.ai.x),
+          y: round2(s.ai.y),
+          z: round2(s.ai.z),
+          yaw: round2(s.ai.yaw),
+          spd: round2(s.ai.speed),
+          hd: s.ai.isHidden() ? 1 : 0,
+          fl: s.ai.flashlightOn ? 1 : 0,
+          sn: s.ai.snareTimer > 0 ? 1 : 0,
+        }));
+      const chaserSnaps: AiChaserSnap[] = this.chasers.map((c) => ({
+        id: c.id,
+        x: round2(c.ai.x),
+        y: round2(c.ai.y),
+        z: round2(c.ai.z),
+        yaw: round2(c.ai.yaw),
+        spd: round2(c.ai.speed),
+        ch: c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE' ? 1 : 0,
+        st: c.ai.stunTimer > 0 ? 1 : 0,
+        al: c.ai.alertPauseTimer > 0 ? 1 : 0,
+      }));
+
+      this.onlineSession.send({
+        t: 'world_snap',
+        el: round2(this.elapsedSec),
+        rem: round2(Math.max(0, this.onlineConfig.timeLimitSec - this.elapsedSec)),
+        host: this.buildLocalNetState(),
+        survs: survSnaps,
+        chasers: chaserSnaps,
+        oniLv: this.oniLevel,
+        oniOrd: this.oniOrder,
+        pulseRem: round2(this.oniPulseActiveTimer),
+        tpCd: round2(this.oniTeleportCooldown),
+        pulseCd: round2(this.oniPulseCooldown),
+        beamCd: round2(this.oniBeamCooldown),
+        inf: this.infectedCount,
+        esc: this.escapedCount,
+        gStun: round2(this.onlineGuestStunPending),
+        gSnare: round2(this.onlineGuestSnarePending),
+        gWarp: round2(this.onlineGuestWarpPending),
+      });
+      this.onlineGuestStunPending = 0;
+      this.onlineGuestSnarePending = 0;
+      this.onlineGuestWarpPending = 0;
+    }
+  }
+
+  private finishOnlineMatchAsHost(winner: 'oni' | 'survivor', reason: OnlineWinReason): void {
+    if (this.onlineMatchEnded) return;
+    this.onlineMatchEnded = true;
+    this.onlineMenuOpen = false;
+    this.ui.showPause(false, true);
+
+    const payload = {
+      t: 'match_end' as const,
+      winner,
+      reason,
+      elapsedSec: round2(this.elapsedSec),
+      infectedCount: this.infectedCount,
+      escapedCount: this.escapedCount,
+      hostTrail: this.playerTrail,
+      guestTrail: this.onlineGuestTrail,
+      chaserTrails: this.chaserTrails,
+      survivorTrails: this.survivorTrails,
+      eventMarkers: this.eventMarkers,
+    };
+
+    this.onlineSession.setPhase('result');
+    this.onlineSession.send(payload);
+
+    if (winner === 'oni' && this.onlineLocalRole === 'survivor') {
+      const remote = this.remoteInterp.getRemotePosition();
+      this.onlineJumpscarePos = { x: remote.x, y: remote.y, z: remote.z, yaw: remote.yaw };
+      this.pendingOnlineResult = payload;
+      this.phase = 'jumpscare';
+      this.jumpscareTimer = 0.85;
+      this.sound.playJumpscare();
+      if (document.pointerLockElement) document.exitPointerLock();
+    } else {
+      this.presentOnlineResult(payload);
+    }
+  }
+
+  private presentOnlineResult(data: {
+    winner: 'oni' | 'survivor';
+    reason: OnlineWinReason;
+    elapsedSec: number;
+    infectedCount: number;
+    escapedCount: number;
+    hostTrail: TrailPoint[];
+    guestTrail: TrailPoint[];
+    chaserTrails: TrailPoint[][];
+    survivorTrails: TrailPoint[][];
+    eventMarkers: GameEventMarker[];
+  }): void {
+    this.phase = 'result';
+    this.onlineMenuOpen = false;
+    this.ui.showPause(false, true);
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+    this.sound.updateProximity(0.016, false, 999, 0, false);
+
+    const snap = this.onlineSession.getSnapshot();
+    const localWon = data.winner === this.onlineLocalRole;
+    if (localWon) {
+      this.sound.playStationClearChime();
+    }
+
+    const localTrail = snap.isHost ? data.hostTrail : data.guestTrail;
+    const remoteTrail = snap.isHost ? data.guestTrail : data.hostTrail;
+    const opponentRole: PlayerRole = this.onlineLocalRole === 'oni' ? 'survivor' : 'oni';
+
+    const chaserTrailsForMap =
+      this.onlineLocalRole === 'oni' ? data.chaserTrails : [remoteTrail, ...data.chaserTrails];
+    const survivorTrailsForMap =
+      this.onlineLocalRole === 'oni' ? [remoteTrail, ...data.survivorTrails] : data.survivorTrails;
+
+    this.ui.showResult(
+      {
+        mode: 'online',
+        outcome: data.winner === 'oni' ? 'oni_win' : 'escaped',
+        elapsedSec: data.elapsedSec,
+        difficulty: 'normal',
+        chaserCount: 1 + data.chaserTrails.length,
+        startAddress: this.startAddress,
+        encounters: this.encounters,
+        hides: this.hides,
+        flashHits: this.flashHits,
+        sightBreaks: this.sightBreaks,
+        distanceMeters: this.distanceMeters,
+        rank: localWon ? 'S' : 'B',
+        isNewBest: false,
+        playerTrail: localTrail,
+        chaserTrails: chaserTrailsForMap,
+        survivorTrails: survivorTrailsForMap,
+        survivorCount: this.activeSurvivorCount,
+        infectedCount: data.infectedCount,
+        escapedCount: data.escapedCount,
+        eventMarkers: data.eventMarkers,
+        online: {
+          rule: this.onlineConfig.rule,
+          timeLimitSec: this.onlineConfig.timeLimitSec,
+          winner: data.winner,
+          reason: data.reason,
+          localRole: this.onlineLocalRole,
+          opponentRole,
+          localName: snap.localName,
+          opponentName: this.onlineOpponentName,
+          isHost: snap.isHost,
+        },
       },
       this.mapData
     );

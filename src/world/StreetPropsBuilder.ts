@@ -7,6 +7,7 @@ import type { TextureFactory } from './TextureFactory';
 
 export interface StreetPropsController {
   hidingSpots: HidingSpotData[];
+  setMaxDynamicLights(maxLights: number): void;
   updateLights(playerX: number, playerY: number, playerZ: number): void;
   updateAnimatedProps(elapsedSec: number): void;
   getNearestCrossingSignal(playerX: number, playerZ: number): { x: number; z: number } | null;
@@ -130,8 +131,10 @@ export function buildStreetProps(
     scene.add(poleInst, lampInst, haloInst);
   }
 
+  const MAX_DYNAMIC_LIGHTS = 5;
+  let activeDynamicLightLimit = MAX_DYNAMIC_LIGHTS;
   const lightPool: THREE.PointLight[] = [];
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < MAX_DYNAMIC_LIGHTS; i++) {
     const pl = new THREE.PointLight(0xffddb0, 26, 36, 1.45);
     pl.position.set(0, -100, 0);
     scene.add(pl);
@@ -147,6 +150,7 @@ export function buildStreetProps(
   const placedGuideCells = new Set<string>();
   const poleCoords: { x: number; y: number; z: number }[] = [];
   const woodMat = new THREE.MeshStandardMaterial({ color: 0x3b3530, roughness: 0.88 });
+  const plateGeo = new THREE.BoxGeometry(0.28, 0.86, 0.08);
 
   let plateCount = 0;
   let guideCount = 0;
@@ -171,17 +175,6 @@ export function buildStreetProps(
         const addr = mapData.getAddressLabel(px, pz);
         poleCoords.push({ x: px, y: py, z: pz });
 
-        const group = new THREE.Group();
-        group.position.set(px, py, pz);
-        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.17, 7.6, 6), woodMat);
-        pole.position.y = 3.8;
-        group.add(pole);
-
-        // 腕金（電柱上部のクロスアーム）
-        const arm = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.12, 0.12), woodMat);
-        arm.position.y = 7.1;
-        group.add(arm);
-
         const plateTex = textures.getAddressPlateTexture(addr);
         const plateMat = new THREE.MeshStandardMaterial({
           map: plateTex,
@@ -190,16 +183,14 @@ export function buildStreetProps(
           emissiveIntensity: 0.5,
           roughness: 0.35,
         });
-        const plate = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.86, 0.08), plateMat);
-        plate.position.set(0, 2.35, 0.18);
-        group.add(plate);
+        const plate = new THREE.Mesh(plateGeo, plateMat);
+        plate.position.set(px, py + 2.35, pz + 0.18);
+        scene.add(plate);
 
-        const plateBack = plate.clone();
-        plateBack.position.set(0, 2.35, -0.18);
+        const plateBack = new THREE.Mesh(plateGeo, plateMat);
+        plateBack.position.set(px, py + 2.35, pz - 0.18);
         plateBack.rotation.y = Math.PI;
-        group.add(plateBack);
-
-        scene.add(group);
+        scene.add(plateBack);
         plateCount++;
       }
     }
@@ -259,6 +250,24 @@ export function buildStreetProps(
     }
   }
 
+  // 電柱本体＆腕金を InstancedMesh 2本へ統合（約220ドローコール削減）
+  if (poleCoords.length > 0) {
+    const poleInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.14, 0.17, 7.6, 6), woodMat, poleCoords.length);
+    const armInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1.5, 0.12, 0.12), woodMat, poleCoords.length);
+    const dummyPole = new THREE.Object3D();
+    poleCoords.forEach((pc, idx) => {
+      dummyPole.rotation.set(0, 0, 0);
+      dummyPole.scale.set(1, 1, 1);
+      dummyPole.position.set(pc.x, pc.y + 3.8, pc.z);
+      dummyPole.updateMatrix();
+      poleInst.setMatrixAt(idx, dummyPole.matrix);
+      dummyPole.position.set(pc.x, pc.y + 7.1, pc.z);
+      dummyPole.updateMatrix();
+      armInst.setMatrixAt(idx, dummyPole.matrix);
+    });
+    scene.add(poleInst, armInst);
+  }
+
   // 電柱間の架空電線（たわみカテナリー曲線）
   buildPowerLines(scene, poleCoords);
 
@@ -266,7 +275,7 @@ export function buildStreetProps(
   buildWinterTrees(scene, mapData, inSafeBounds);
   buildParkedSnowCars(scene, mapData, inSafeBounds);
 
-  // 5. 光る自動販売機
+  // 5. 光る自動販売機（InstancedMesh へ統合）
   const vendingTex = textures.getVendingTexture();
   const vendingMat = new THREE.MeshStandardMaterial({
     map: vendingTex,
@@ -276,8 +285,8 @@ export function buildStreetProps(
     roughness: 0.25,
   });
   const placedVendCells = new Set<string>();
-  let vendCount = 0;
-  for (let i = 0; i < mapData.raw.navNodes.length && vendCount < 36; i += 19) {
+  const vendPlacements: { x: number; y: number; z: number; yaw: number }[] = [];
+  for (let i = 0; i < mapData.raw.navNodes.length && vendPlacements.length < 36; i += 19) {
     const n = mapData.raw.navNodes[i];
     if (!inSafeBounds(n.x, n.z, 26)) continue;
     const vCell = `${Math.round(n.x / 120)},${Math.round(n.z / 120)}`;
@@ -292,11 +301,19 @@ export function buildStreetProps(
     if (mapData.isPointOnCarriageway(vx, vz, 0.4) || mapData.isPointInAnyBuilding(vx, vz, 0.5)) continue;
     placedVendCells.add(vCell);
     const vy = mapData.getElevation(vx, vz);
-    const vend = new THREE.Mesh(new THREE.BoxGeometry(1.15, 1.85, 0.8), vendingMat);
-    vend.position.set(vx, vy + 0.92, vz);
-    vend.rotation.y = roadYaw - Math.PI / 2;
-    scene.add(vend);
-    vendCount++;
+    vendPlacements.push({ x: vx, y: vy + 0.92, z: vz, yaw: roadYaw - Math.PI / 2 });
+  }
+  if (vendPlacements.length > 0) {
+    const vendInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1.15, 1.85, 0.8), vendingMat, vendPlacements.length);
+    const dummyVend = new THREE.Object3D();
+    vendPlacements.forEach((vp, idx) => {
+      dummyVend.position.set(vp.x, vp.y, vp.z);
+      dummyVend.rotation.set(0, vp.yaw, 0);
+      dummyVend.scale.set(1, 1, 1);
+      dummyVend.updateMatrix();
+      vendInst.setMatrixAt(idx, dummyVend.matrix);
+    });
+    scene.add(vendInst);
   }
 
   // 6. 隠れ場所（ゴミステーション・公衆電話ボックス・除雪シェルター）
@@ -401,6 +418,11 @@ export function buildStreetProps(
   buildGuardrailsAndSnowbanks(scene, mapData, inSafeBounds);
 
   let latestElapsed = 0;
+  let lastLightUpdateX = Infinity;
+  let lastLightUpdateZ = Infinity;
+  let lastLightUpdateElapsed = -1;
+  let lastAnimUpdateElapsed = -1;
+  let cachedNearestLightIdx: number[] = [];
   const flickerCol = new THREE.Color();
 
   const getFaultFactor = (sl: StreetLightPos, t: number): number => {
@@ -414,20 +436,36 @@ export function buildStreetProps(
 
   return {
     hidingSpots,
+    setMaxDynamicLights(maxLights: number) {
+      activeDynamicLightLimit = Math.max(0, Math.min(lightPool.length, Math.floor(maxLights)));
+      for (let k = activeDynamicLightLimit; k < lightPool.length; k++) {
+        lightPool[k].intensity = 0;
+      }
+      lastLightUpdateElapsed = -1;
+    },
     updateLights(playerX: number, _playerY: number, playerZ: number) {
       if (streetLights.length === 0) return;
-      const nearest: { idx: number; dSq: number }[] = [];
-      for (let i = 0; i < streetLights.length; i++) {
-        const sl = streetLights[i];
-        const dSq = (sl.x - playerX) ** 2 + (sl.z - playerZ) ** 2;
-        if (dSq > 105 * 105) continue;
-        nearest.push({ idx: i, dSq });
+      const movedSq = (playerX - lastLightUpdateX) ** 2 + (playerZ - lastLightUpdateZ) ** 2;
+      const elapsedDelta = Math.abs(latestElapsed - lastLightUpdateElapsed);
+      if (movedSq >= 2.5 * 2.5 || elapsedDelta >= 0.25 || lastLightUpdateElapsed < 0) {
+        lastLightUpdateX = playerX;
+        lastLightUpdateZ = playerZ;
+        lastLightUpdateElapsed = latestElapsed;
+        const nearest: { idx: number; dSq: number }[] = [];
+        for (let i = 0; i < streetLights.length; i++) {
+          const sl = streetLights[i];
+          const dSq = (sl.x - playerX) ** 2 + (sl.z - playerZ) ** 2;
+          if (dSq > 105 * 105) continue;
+          nearest.push({ idx: i, dSq });
+        }
+        nearest.sort((a, b) => a.dSq - b.dSq);
+        cachedNearestLightIdx = nearest.slice(0, activeDynamicLightLimit).map((n) => n.idx);
       }
-      nearest.sort((a, b) => a.dSq - b.dSq);
+
       for (let k = 0; k < lightPool.length; k++) {
         const pl = lightPool[k];
-        if (k < nearest.length) {
-          const sl = streetLights[nearest[k].idx];
+        if (k < activeDynamicLightLimit && k < cachedNearestLightIdx.length) {
+          const sl = streetLights[cachedNearestLightIdx[k]];
           const flicker = getFaultFactor(sl, latestElapsed);
           pl.position.set(sl.x, sl.y, sl.z);
           pl.color.setHex(sl.isMain ? 0xffe4bd : 0xd0e4ff);
@@ -439,6 +477,10 @@ export function buildStreetProps(
     },
     updateAnimatedProps(elapsedSec: number) {
       latestElapsed = elapsedSec;
+      if (Math.abs(elapsedSec - lastAnimUpdateElapsed) < 0.065 && lastAnimUpdateElapsed >= 0) {
+        return;
+      }
+      lastAnimUpdateElapsed = elapsedSec;
       signalSys.update(elapsedSec);
       if (lampInst && haloInst && faultyLights.length > 0) {
         for (const sl of faultyLights) {

@@ -76,13 +76,16 @@ export class MapData {
   private readonly intersectionGrid = new Map<string, { x: number; z: number }[]>();
 
   constructor(raw: SumikawaMapData) {
-    this.raw = raw;
+    this.raw = {
+      ...raw,
+      buildings: [...raw.buildings],
+    };
     this.gridX = raw.elevation.gridX;
     this.gridZ = raw.elevation.gridZ;
     this.bounds = raw.elevation.bounds;
     this.heights = raw.elevation.heights;
 
-    this.normalizeRoadsAndNodes(raw);
+    this.normalizeRoadsAndNodes(this.raw);
 
     const sx = raw.stationPos.x;
     const sz = raw.stationPos.z;
@@ -262,11 +265,28 @@ export class MapData {
     const stationX = raw.stationPos.x;
     const stationZ = raw.stationPos.z;
 
-    // 1. 面積38m²未満の物置・極小倉庫など（無名・非ブランド）を除外し、現実の家屋数へ近づける
+    // 1. 面積38m²未満の物置・極小倉庫など（無名・非ブランド）を除外し、
+    //    実測規模マップ(>500棟)では無名住宅を座標ハッシュで決定論的に間引いて描画・衝突判定を軽量化する
+    const isLargeRealMap = raw.buildings.length > 500;
     raw.buildings = raw.buildings.filter((b) => {
       if (b.polygon.length < 3) return false;
-      if (b.category === 'house' && !b.name && !b.brand && polygonArea(b.polygon) < 38) {
-        return false;
+      if (b.category === 'house' && !b.name && !b.brand) {
+        const area = polygonArea(b.polygon);
+        if (area < (isLargeRealMap ? 58 : 38)) return false;
+        if (isLargeRealMap) {
+          let cx = 0;
+          let cz = 0;
+          for (const [px, pz] of b.polygon) {
+            cx += px;
+            cz += pz;
+          }
+          cx /= b.polygon.length;
+          cz /= b.polygon.length;
+          const h = Math.abs(Math.imul(Math.round(cx * 2), 73856093) ^ Math.imul(Math.round(cz * 2), 19349663)) % 10;
+          if (h >= 5) return false;
+        }
+      } else if (isLargeRealMap && b.category === 'low_apt' && !b.name && !b.brand) {
+        if (polygonArea(b.polygon) < 55) return false;
       }
       return true;
     });

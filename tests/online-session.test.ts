@@ -1,0 +1,253 @@
+import { describe, expect, it, vi } from 'vitest';
+import { NavGraph } from '../src/ai/NavGraph';
+import { SurvivorAI } from '../src/ai/SurvivorAI';
+import {
+  OnlineSessionManager,
+  computeOniBeamHumanSnareSec,
+  evaluateOnlineMatchOutcome,
+  resolveMatchRoles,
+} from '../src/online/OnlineSessionManager';
+import {
+  buildInviteUrl,
+  generateRoomCode,
+  normalizeRoomCode,
+  parseRoomCodeFromUrl,
+} from '../src/online/OnlineTypes';
+import { createMockTransportPair } from '../src/online/P2PTransport';
+import { CollisionSystem } from '../src/physics/CollisionSystem';
+import type { BuildingData, SumikawaMapData } from '../src/types/map';
+import { MapData } from '../src/world/MapData';
+
+function createLargeSyntheticMap(houseCount: number): SumikawaMapData {
+  const gridSize = 9;
+  const bounds = { minX: -300, maxX: 300, minZ: -300, maxZ: 300 };
+  const buildings: BuildingData[] = [
+    {
+      polygon: [
+        [60, 60],
+        [80, 60],
+        [80, 80],
+        [60, 80],
+      ],
+      height: 12,
+      category: 'school',
+      name: '澄川テスト小学校',
+    },
+    {
+      polygon: [
+        [-70, 50],
+        [-58, 50],
+        [-58, 62],
+        [-70, 62],
+      ],
+      height: 8,
+      category: 'commercial',
+      brand: 'セイコーマート',
+    },
+  ];
+
+  for (let i = 0; i < houseCount; i++) {
+    const gx = (i % 25) * 18 - 220;
+    const gz = Math.floor(i / 25) * 18 - 220;
+    buildings.push({
+      polygon: [
+        [gx, gz],
+        [gx + 9, gz],
+        [gx + 9, gz + 9],
+        [gx, gz + 9],
+      ],
+      height: 6,
+      category: 'house',
+    });
+  }
+
+  return {
+    meta: {
+      originLat: 43.0169,
+      originLon: 141.3673,
+      bounds,
+      generatedAt: '',
+      source: 'test',
+    },
+    elevation: {
+      gridX: gridSize,
+      gridZ: gridSize,
+      bounds,
+      baseElevation: 60,
+      heights: new Array(gridSize * gridSize).fill(0),
+    },
+    stationPos: { x: 0, z: 0 },
+    buildings,
+    roads: [
+      {
+        points: [
+          [-260, 260],
+          [260, 260],
+        ],
+        type: 'tertiary',
+        width: 7.5,
+      },
+    ],
+    navNodes: [
+      { id: 0, x: 0, z: 0, neighbors: [1], roadType: 'tertiary' },
+      { id: 1, x: 100, z: 0, neighbors: [0, 2], roadType: 'tertiary' },
+      { id: 2, x: 200, z: 0, neighbors: [1, 3], roadType: 'tertiary' },
+      { id: 3, x: -160, z: 140, neighbors: [2], roadType: 'tertiary' },
+    ],
+    subwayLines: [],
+    waterways: [],
+    parks: [],
+    schools: [],
+    landmarks: [],
+  };
+}
+
+describe('オンライン対戦コア仕様と軽量化ロジック', () => {
+  it('ルームコード生成・正規化・招待URLパースが正しく動作する', () => {
+    const code = generateRoomCode(6);
+    expect(code).toHaveLength(6);
+    expect(code).toMatch(/^[A-HJ-NP-Z2-9]{6}$/);
+
+    expect(normalizeRoomCode(' ab-12_cd ')).toBe('AB12CD');
+    expect(parseRoomCodeFromUrl('?foo=1&room=k7m4xp')).toBe('K7M4XP');
+    expect(parseRoomCodeFromUrl('')).toBe('');
+
+    const url = buildInviteUrl('k7m4xp', 'https://hondasan.github.io/run_away/');
+    expect(url).toBe('https://hondasan.github.io/run_away/?room=K7M4XP');
+  });
+
+  it('MockTransportペアでホスト作成・ゲスト参加・設定同期・切断通知が機能する', async () => {
+    const [hostTr, guestTr] = createMockTransportPair();
+    const hostDisconnect = vi.fn();
+    const guestDisconnect = vi.fn();
+
+    const hostSess = new OnlineSessionManager(
+      { onDisconnectedDuringMatch: hostDisconnect },
+      () => hostTr
+    );
+    const guestSess = new OnlineSessionManager(
+      { onDisconnectedDuringMatch: guestDisconnect },
+      () => guestTr
+    );
+
+    const code = await hostSess.createRoom('ホスト太郎', { rule: 'survival', timeLimitSec: 300 });
+    await guestSess.joinRoom(code, 'ゲスト花子');
+
+    expect(hostSess.getSnapshot().peerConnected).toBe(true);
+    expect(hostSess.getSnapshot().remoteName).toBe('ゲスト花子');
+    expect(guestSess.getSnapshot().status).toBe('lobby');
+    expect(guestSess.getSnapshot().remoteName).toBe('ホスト太郎');
+    expect(guestSess.getSnapshot().config.rule).toBe('survival');
+    expect(guestSess.getSnapshot().config.timeLimitSec).toBe(300);
+
+    hostSess.updateConfig({ timeLimitSec: 600, aiSurvivorCount: 8 });
+    expect(guestSess.getSnapshot().config.timeLimitSec).toBe(600);
+    expect(guestSess.getSnapshot().config.aiSurvivorCount).toBe(8);
+
+    hostSess.setPhase('playing');
+    guestSess.setPhase('playing');
+    guestSess.leaveRoom();
+    expect(hostDisconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('役職決定と攻守交代が正しく切り替わる', () => {
+    expect(resolveMatchRoles('host_oni')).toEqual({ hostRole: 'oni', guestRole: 'survivor' });
+    expect(resolveMatchRoles('host_survivor')).toEqual({ hostRole: 'survivor', guestRole: 'oni' });
+    expect(resolveMatchRoles('host_oni', 'oni', true)).toEqual({ hostRole: 'survivor', guestRole: 'oni' });
+    expect(resolveMatchRoles('host_oni', 'survivor', true)).toEqual({ hostRole: 'oni', guestRole: 'survivor' });
+  });
+
+  it('オンライン勝敗判定が駅脱出・時間制限サバイバル双方で仕様通りに動く', () => {
+    // 1) 駅脱出：駅到達で逃走者勝利（ただし隠密中は脱出にならない）
+    expect(
+      evaluateOnlineMatchOutcome({
+        rule: 'station',
+        timeLimitSec: 180,
+        elapsedSec: 45,
+        survivorCaughtBy: null,
+        survivorAtStation: true,
+        survivorHidden: true,
+      })
+    ).toBeNull();
+
+    expect(
+      evaluateOnlineMatchOutcome({
+        rule: 'station',
+        timeLimitSec: 180,
+        elapsedSec: 45,
+        survivorCaughtBy: null,
+        survivorAtStation: true,
+        survivorHidden: false,
+      })
+    ).toEqual({ winner: 'survivor', reason: 'escaped_station' });
+
+    // 2) 人間逃走者が捕まったら即座に鬼の勝利
+    expect(
+      evaluateOnlineMatchOutcome({
+        rule: 'survival',
+        timeLimitSec: 60,
+        elapsedSec: 59,
+        survivorCaughtBy: 'ally',
+        survivorAtStation: false,
+        survivorHidden: false,
+      })
+    ).toEqual({ winner: 'oni', reason: 'caught_by_ally' });
+
+    // 3) 時間制限サバイバル：駅に入っても終了せず、制限時間到達で逃走者勝利
+    expect(
+      evaluateOnlineMatchOutcome({
+        rule: 'survival',
+        timeLimitSec: 60,
+        elapsedSec: 50,
+        survivorCaughtBy: null,
+        survivorAtStation: true,
+        survivorHidden: false,
+      })
+    ).toBeNull();
+
+    expect(
+      evaluateOnlineMatchOutcome({
+        rule: 'survival',
+        timeLimitSec: 60,
+        elapsedSec: 60.1,
+        survivorCaughtBy: null,
+        survivorAtStation: false,
+        survivorHidden: false,
+      })
+    ).toEqual({ winner: 'survivor', reason: 'survived_time' });
+  });
+
+  it('対人戦の呪縛ビームはLv.4覚醒でも即死せず4.0秒足止めに緩和される', () => {
+    expect(computeOniBeamHumanSnareSec(2)).toBe(3.5);
+    expect(computeOniBeamHumanSnareSec(3)).toBe(3.5);
+    expect(computeOniBeamHumanSnareSec(4)).toBe(4.0);
+  });
+
+  it('サバイバルモード時のSurvivorAIは駅半径に入ってもESCAPEDにならず逃げ続ける', () => {
+    const raw = createLargeSyntheticMap(2);
+    const mapData = new MapData(raw);
+    const collision = new CollisionSystem(mapData);
+    const navGraph = new NavGraph(raw.navNodes);
+    const surv = new SurvivorAI(0, 2, 0, mapData, navGraph, collision, []);
+
+    for (let i = 0; i < 15; i++) {
+      surv.update(0.1, [{ x: -200, y: 0, z: -200 }], { x: 0, z: 0 }, 7, false);
+    }
+    expect(surv.state).not.toBe('ESCAPED');
+    expect(surv.isActive()).toBe(true);
+  });
+
+  it('大規模実測マップでは無名住宅が決定論的に約半減し、学校・店舗は100%保持される', () => {
+    const rawA = createLargeSyntheticMap(600);
+    const rawB = createLargeSyntheticMap(600);
+    const mapA = new MapData(rawA);
+    const mapB = new MapData(rawB);
+
+    expect(mapA.raw.buildings.length).toBeLessThan(400);
+    expect(mapA.raw.buildings.length).toBeGreaterThan(200);
+    expect(mapA.raw.buildings.some((b) => b.name === '澄川テスト小学校')).toBe(true);
+    expect(mapA.raw.buildings.some((b) => b.brand === 'セイコーマート')).toBe(true);
+    // ホスト・ゲストで100%同一の結果になること
+    expect(mapA.raw.buildings.length).toBe(mapB.raw.buildings.length);
+  });
+});

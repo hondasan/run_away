@@ -5,6 +5,7 @@ import type { MapData } from './MapData';
 import type { TextureFactory } from './TextureFactory';
 
 export interface HorrorAtmosphereController {
+  setEnabled(enabled: boolean): void;
   update(
     dt: number,
     elapsedSec: number,
@@ -250,8 +251,20 @@ export function buildHorrorAtmosphere(
   // 3. 街角の不気味オブジェクト（途切れる足跡・壊れた黒い傘・不穏な張り紙）
   buildStreetHorrorProps(scene, mapData, navGraph, textures, inSafeBounds);
 
+  let enabled = true;
+
   return {
+    setEnabled(flag: boolean) {
+      enabled = flag;
+      for (const w of watchers) {
+        w.group.visible = flag && !w.vanished;
+      }
+      for (const ww of windowWatchers) {
+        ww.mesh.visible = flag && !ww.gone;
+      }
+    },
     update(dt, _elapsedSec, playerX, _playerY, playerZ, playerYaw, flashlightOn, onVanishCue) {
+      if (!enabled) return;
       const fwdX = -Math.sin(playerYaw);
       const fwdZ = -Math.cos(playerYaw);
       const rightX = Math.cos(playerYaw);

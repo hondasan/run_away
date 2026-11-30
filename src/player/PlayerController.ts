@@ -41,7 +41,9 @@ export class PlayerController {
   public readonly flashMaxCooldown = 25;
   public oniStunTimer = 0;
   public warpLockTimer = 0;
+  public snareTimer = 0;
   private oniSpeedMult = 1.0;
+  private shadowEnabled = true;
 
   private readonly camera: THREE.PerspectiveCamera;
   private readonly mapData: MapData;
@@ -368,6 +370,42 @@ export class PlayerController {
     this.triggerCameraShake(0.04, 0.25);
   }
 
+  public applySnare(durationSec: number): void {
+    this.snareTimer = Math.max(this.snareTimer, durationSec);
+    this.isSprinting = false;
+    if (this.hidingSpot) {
+      const spot = this.hidingSpot;
+      this.hidingSpot = null;
+      const outX = spot.x + Math.sin(spot.yaw) * 1.4;
+      const outZ = spot.z + Math.cos(spot.yaw) * 1.4;
+      const resolved = this.collision.resolveMovement(this.x, this.z, outX, outZ, 0.42);
+      this.x = resolved.x;
+      this.z = resolved.z;
+      this.y = this.mapData.getElevation(this.x, this.z);
+      this.flashlightOn = true;
+      this.callbacks.onExitHide?.();
+    }
+    this.triggerCameraShake(0.042, 0.28);
+  }
+
+  public setShadowConfig(enabled: boolean, mapSize = 512, far = 40): void {
+    this.shadowEnabled = enabled;
+    if (!enabled) {
+      this.spotLight.castShadow = false;
+      return;
+    }
+    const curSize = this.spotLight.shadow.mapSize.width;
+    if (curSize !== mapSize) {
+      this.spotLight.shadow.mapSize.set(mapSize, mapSize);
+      if (this.spotLight.shadow.map) {
+        this.spotLight.shadow.map.dispose();
+        this.spotLight.shadow.map = null;
+      }
+    }
+    this.spotLight.shadow.camera.far = far;
+    this.spotLight.shadow.camera.updateProjectionMatrix();
+  }
+
   public spawn(x: number, z: number, facingYaw: number): void {
     this.x = x;
     this.z = z;
@@ -387,6 +425,7 @@ export class PlayerController {
     this.flashBurstTimer = 0;
     this.oniStunTimer = 0;
     this.warpLockTimer = 0;
+    this.snareTimer = 0;
     this.oniSpeedMult = 1.0;
     this.virtualMoveX = 0;
     this.virtualMoveY = 0;
@@ -536,7 +575,7 @@ export class PlayerController {
   }
 
   public toggleHide(): void {
-    if (this.role === 'oni') return;
+    if (this.role === 'oni' || this.snareTimer > 0) return;
     if (this.hidingSpot) {
       const spot = this.hidingSpot;
       this.hidingSpot = null;
@@ -569,6 +608,7 @@ export class PlayerController {
     if (this.flashBurstTimer > 0) this.flashBurstTimer = Math.max(0, this.flashBurstTimer - dt);
     if (this.oniStunTimer > 0) this.oniStunTimer = Math.max(0, this.oniStunTimer - dt);
     if (this.warpLockTimer > 0) this.warpLockTimer = Math.max(0, this.warpLockTimer - dt);
+    if (this.snareTimer > 0) this.snareTimer = Math.max(0, this.snareTimer - dt);
     if (this.shakeTimer > 0) {
       this.shakeTimer = Math.max(0, this.shakeTimer - dt);
       if (this.shakeTimer === 0) this.shakeIntensity = 0;
@@ -615,6 +655,7 @@ export class PlayerController {
     const wantSprint =
       (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprintActive) &&
       !this.isCrouching &&
+      this.snareTimer <= 0 &&
       inputMag > 0.25;
 
     if (wantSprint && !this.exhausted && this.stamina > 0) {
@@ -657,6 +698,9 @@ export class PlayerController {
       }
       if (this.oniStunTimer > 0) {
         baseSpeed *= 0.18;
+      }
+      if (this.role === 'survivor' && this.snareTimer > 0) {
+        baseSpeed *= 0.22;
       }
 
       const normal = this.mapData.getSlopeNormal(this.x, this.z);
@@ -856,7 +900,7 @@ export class PlayerController {
     const lightOriginZ = this.z + (this.viewMode === 'tps' ? -Math.sin(this.yaw) * 0.28 : 0);
 
     this.spotLight.intensity = lightIntensity;
-    this.spotLight.castShadow = lightIntensity > 0.5;
+    this.spotLight.castShadow = this.shadowEnabled && lightIntensity > 0.5;
     this.spotLight.position.set(lightOriginX, lightOriginY, lightOriginZ);
     this.spotTarget.position.set(
       lightOriginX + forwardX * 12,

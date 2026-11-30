@@ -149,7 +149,8 @@ export class SurvivorAI {
     dt: number,
     onis: OniAgentPos[],
     goalPos: { x: number; z: number },
-    goalRadius: number
+    goalRadius: number,
+    allowStationEscape = true
   ): void {
     this.justFlashedOni = false;
     this.justStartedHide = false;
@@ -172,9 +173,9 @@ export class SurvivorAI {
     }
     this.nearestOniDist = minOniDist;
 
-    // 1. 澄川駅へ到達したら脱出完了
+    // 1. 澄川駅へ到達したら脱出完了（時間制限サバイバル時は無効）
     const distGoal = Math.hypot(goalPos.x - this.x, goalPos.z - this.z);
-    if (distGoal <= goalRadius && this.state !== 'HIDE') {
+    if (allowStationEscape && distGoal <= goalRadius && this.state !== 'HIDE') {
       this.state = 'ESCAPED';
       this.speed = 0;
       this.hidingSpot = null;
@@ -281,17 +282,21 @@ export class SurvivorAI {
       targetSpeed = jog ? this.walkSpeed * jogMul : this.walkSpeed;
       this.stamina = Math.min(100, this.stamina + 13 * dt);
 
-      // 澄川駅広場（28m以内）に入ったら A* を卒業し、駅中央の開放口へ直進進入する（駅手前足踏みバグ修正）
-      if (distGoal <= 28) {
+      // 澄川駅広場（28m以内）に入ったら A* を卒業し、駅中央の開放口へ直進進入する（駅脱出ルール時のみ）
+      if (allowStationEscape && distGoal <= 28) {
         const snareMul = this.snareTimer > 0 ? 0.22 : 1.0;
         const approachTarget = this.computeStationApproachPoint(goalPos);
         this.moveDirect(dt, approachTarget.x, approachTarget.z, targetSpeed * snareMul);
         return;
       }
 
-      if (this.repathTimer <= 0) {
-        this.repathTimer = 3.2;
-        this.repathToStation();
+      if (this.repathTimer <= 0 || (!allowStationEscape && this.pathIndex >= this.path.length)) {
+        this.repathTimer = allowStationEscape ? 3.2 : 4.2;
+        if (allowStationEscape) {
+          this.repathToStation();
+        } else {
+          this.repathWander(nearestOni);
+        }
       }
     }
 
@@ -299,7 +304,13 @@ export class SurvivorAI {
       targetSpeed *= 0.22;
     }
 
-    this.followPath(dt, targetSpeed, goalPos.x, goalPos.z);
+    if (allowStationEscape) {
+      this.followPath(dt, targetSpeed, goalPos.x, goalPos.z);
+    } else {
+      const lastNode =
+        this.path.length > 0 ? this.navGraph.nodes[this.path[this.path.length - 1]] : null;
+      this.followPath(dt, targetSpeed, lastNode ? lastNode.x : this.x, lastNode ? lastNode.z : this.z);
+    }
 
     // 6. スタック検知（建物の角等で 1.5s 以上進めない場合は道路ノードへ再経路）
     this.stuckTimer += dt;
@@ -311,8 +322,10 @@ export class SurvivorAI {
       if (moved < 0.45 && this.snareTimer <= 0) {
         if (this.state === 'EVADE' && nearestOni) {
           this.repathEvade(nearestOni, goalPos);
-        } else {
+        } else if (allowStationEscape) {
           this.repathToStation();
+        } else {
+          this.repathWander(nearestOni);
         }
       }
     }
@@ -354,6 +367,30 @@ export class SurvivorAI {
   private repathToStation(): void {
     const startId = this.navGraph.findNearestNode(this.x, this.z);
     this.path = this.navGraph.findPath(startId, this.goalNodeId);
+    this.pathIndex = this.path.length > 1 ? 1 : 0;
+  }
+
+  private repathWander(nearestOni: OniAgentPos | null): void {
+    const nodes = this.navGraph.nodes;
+    if (nodes.length === 0) return;
+    let bestId = -1;
+    let bestScore = -Infinity;
+    for (let k = 0; k < 24; k++) {
+      const n = nodes[Math.floor(Math.random() * nodes.length)];
+      const dSelf = Math.hypot(n.x - this.x, n.z - this.z);
+      if (dSelf < 80 || dSelf > 360) continue;
+      const dOni = nearestOni ? Math.hypot(n.x - nearestOni.x, n.z - nearestOni.z) : 120;
+      const score = dOni * 1.1 + Math.random() * 45;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = n.id;
+      }
+    }
+    if (bestId < 0) {
+      bestId = nodes[Math.floor(Math.random() * nodes.length)].id;
+    }
+    const startId = this.navGraph.findNearestNode(this.x, this.z);
+    this.path = this.navGraph.findPath(startId, bestId);
     this.pathIndex = this.path.length > 1 ? 1 : 0;
   }
 

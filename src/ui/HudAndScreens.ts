@@ -1,3 +1,15 @@
+import type { OnlineSessionSnapshot } from '../online/OnlineSessionManager';
+import {
+  ONLINE_AI_SURVIVOR_OPTIONS,
+  SURVIVAL_TIME_OPTIONS,
+  buildInviteUrl,
+  formatSurvivalTimeLabel,
+  loadNickname,
+  normalizeRoomCode,
+  saveNickname,
+  type OnlineRoomConfig,
+  type RoleAssignment,
+} from '../online/OnlineTypes';
 import {
   ACHIEVEMENTS,
   DIFFICULTY_CONFIG,
@@ -9,6 +21,7 @@ import {
   type GameResult,
   type GameSettings,
   type LocationContext,
+  type OnlineRule,
   type SpawnArea,
 } from '../types/map';
 import type { MapData } from '../world/MapData';
@@ -33,6 +46,17 @@ export interface OniHudState {
   nearestStationSurvivorDist: number;
   survivorPositions: { x: number; z: number }[];
   allyPositions: { x: number; z: number }[];
+  isOnlinePvP?: boolean;
+}
+
+export interface OnlineHudState {
+  rule: OnlineRule;
+  remainingSec: number;
+  timeLimitSec: number;
+  localRole: 'oni' | 'survivor';
+  opponentName: string;
+  pingMs: number | null;
+  snareTimer: number;
 }
 
 export interface UiHandlers {
@@ -42,6 +66,13 @@ export interface UiHandlers {
   onBackToTitle: () => void;
   onPauseRequest: () => void;
   onSettingsChange?: (settings: GameSettings) => void;
+  onOnlineCreateRoom?: (nickname: string) => void;
+  onOnlineJoinRoom?: (roomCode: string, nickname: string) => void;
+  onOnlineConfigChange?: (patch: Partial<OnlineRoomConfig>) => void;
+  onOnlineStartMatch?: () => void;
+  onOnlineLeaveRoom?: () => void;
+  onOnlineRematch?: (swapRoles: boolean) => void;
+  onOnlineReturnLobby?: () => void;
   onTouchMove: (x: number, y: number) => void;
   onTouchLook: (dx: number, dy: number) => void;
   onTouchSprintChange: (active: boolean) => void;
@@ -59,7 +90,6 @@ export interface UiHandlers {
 export class HudAndScreens {
   private readonly root: HTMLElement;
   private selectedMode: GameMode = 'escape';
-  private activeMode: GameMode = 'escape';
   private selectedDifficulty: Difficulty = 'normal';
   private selectedArea: SpawnArea = 'random';
   private selectedChaserCount = 1;
@@ -74,8 +104,42 @@ export class HudAndScreens {
   private achievementsStripEl!: HTMLElement;
   private settingsModalEl!: HTMLElement;
   private pauseScreen!: HTMLElement;
+  private pauseSubEl!: HTMLElement;
+  private pauseRetryBtn!: HTMLButtonElement;
+  private pauseTitleBtn!: HTMLButtonElement;
   private resultScreen!: HTMLElement;
   private hudLayer!: HTMLElement;
+
+  // オンラインUI
+  private onlineLobbyScreen!: HTMLElement;
+  private onlineNickInput!: HTMLInputElement;
+  private onlineCodeInput!: HTMLInputElement;
+  private lobbyCodeEl!: HTMLElement;
+  private lobbyConnBadgeEl!: HTMLElement;
+  private lobbyErrorBoxEl!: HTMLElement;
+  private lobbyHostNameEl!: HTMLElement;
+  private lobbyGuestNameEl!: HTMLElement;
+  private lobbyHostRoleEl!: HTMLElement;
+  private lobbyGuestRoleEl!: HTMLElement;
+  private lobbySettingsEl!: HTMLElement;
+  private lobbyTimeRowEl!: HTMLElement;
+  private lobbyStartBtn!: HTMLButtonElement;
+  private lobbyWaitHintEl!: HTMLElement;
+  private lobbyCopyHintEl!: HTMLElement;
+  private onlineMatchBarEl!: HTMLElement;
+  private onlineDisconnectModal!: HTMLElement;
+  private onlineDisconnectMsgEl!: HTMLElement;
+  private soloResultActionsEl!: HTMLElement;
+  private onlineResultActionsEl!: HTMLElement;
+  private onlineRematchSwapBtn!: HTMLButtonElement;
+  private onlineRematchSameBtn!: HTMLButtonElement;
+  private onlineBackLobbyBtn!: HTMLButtonElement;
+  private onlineGuestWaitEl!: HTMLElement;
+  private onlineGuestLeaveBtn!: HTMLButtonElement;
+  private latestLobbySnap: OnlineSessionSnapshot | null = null;
+  private lastMapDrawAt = 0;
+  private lastStatusHtml = '';
+  private lastCompassHtml = '';
 
   private vignetteEl!: HTMLElement;
   private hideFrameEl!: HTMLElement;
@@ -178,61 +242,177 @@ export class HudAndScreens {
           <div id="achievements-strip" class="achievements-strip"></div>
 
           <div class="mode-selector">
-            <button class="mode-btn active" data-mode="escape">逃走モード（澄川駅へ脱出）</button>
-            <button class="mode-btn oni" data-mode="oni">鬼モード（増え鬼ハンター）</button>
+            <button class="mode-btn active" data-mode="escape">逃走モード（対AI）</button>
+            <button class="mode-btn oni" data-mode="oni">鬼モード（対AI）</button>
+            <button class="mode-btn online" data-mode="online">オンライン対戦（1vs1）</button>
           </div>
 
-          <div class="area-selector">
-            <button class="area-btn active" data-area="random">澄川全域（ランダム）</button>
-            <button class="area-btn" data-area="sumikawa5">澄川5条（澄川小・公園周辺）</button>
-            <button class="area-btn" data-area="hiragishi">平岸通・商店街（純連・店舗街）</button>
+          <div id="solo-config-wrap">
+            <div class="area-selector">
+              <button class="area-btn active" data-area="random">澄川全域（ランダム）</button>
+              <button class="area-btn" data-area="sumikawa5">澄川5条（澄川小・公園周辺）</button>
+              <button class="area-btn" data-area="hiragishi">平岸通・商店街（純連・店舗街）</button>
+            </div>
+
+            <div id="escape-diff-grid" class="difficulty-grid">${diffs}</div>
+
+            <div id="chaser-count-row" class="chaser-count-row">
+              <span class="chaser-count-label">追跡者の数</span>
+              <div class="chaser-count-btns">
+                ${[1, 2, 3, 4, 5]
+                  .map(
+                    (n) =>
+                      `<button class="count-btn ${n === this.selectedChaserCount ? 'active' : ''}" data-count="${n}">${n}体</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div id="survivor-count-row" class="chaser-count-row hidden">
+              <span class="chaser-count-label">逃走者の数（捕まえると仲間鬼に感染）</span>
+              <div class="survivor-count-btns chaser-count-btns">
+                ${[3, 4, 5, 6, 7, 8]
+                  .map(
+                    (n) =>
+                      `<button class="count-btn ${n === this.selectedSurvivorCount ? 'active' : ''}" data-surv="${n}">${n}人</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div id="controls-box-escape" class="controls-box">
+              <div class="ctrl-item"><kbd>WASD</kbd> 移動 / マウスで視点</div>
+              <div class="ctrl-item"><kbd>Shift</kbd> ダッシュ / <kbd>Ctrl</kbd> しゃがみ</div>
+              <div class="ctrl-item"><kbd>F</kbd> 懐中電灯 / <kbd>E</kbd> 隠れる</div>
+              <div class="ctrl-item"><kbd>Q</kbd> 閃光目くらまし（25秒CT）</div>
+              <div class="ctrl-item"><kbd>V</kbd> FPS/TPS / <kbd>M</kbd> 地図切替</div>
+              <div class="ctrl-item"><kbd>iPad</kbd> 左スティック移動・右スワイプ視点</div>
+            </div>
+
+            <div id="controls-box-oni" class="controls-box hidden">
+              <div class="ctrl-item"><kbd>WASD</kbd> 追跡移動 / <kbd>Shift</kbd> 捕獲ダッシュ</div>
+              <div class="ctrl-item"><kbd>T</kbd> 空間跳躍（55〜80m先 / 35秒CT・着地硬直）</div>
+              <div class="ctrl-item"><kbd>Q</kbd> 気配パルス（物陰の完全隠密は非感知）</div>
+              <div class="ctrl-item"><kbd>F</kbd> 呪縛ビーム（Lv.2解放） / 覚醒即感染（Lv.4）</div>
+              <div class="ctrl-item"><kbd>G</kbd> 仲間指示（自由包囲／駅封鎖／集結）</div>
+              <div class="ctrl-item"><kbd>増え鬼</kbd> 捕獲で速度＆能力強化・過半数捕獲で勝利</div>
+            </div>
+
+            <button id="start-btn" class="primary-btn">澄川の深夜へ出る（スタート）</button>
           </div>
 
-          <div id="escape-diff-grid" class="difficulty-grid">${diffs}</div>
+          <div id="online-entry-wrap" class="online-entry-wrap hidden">
+            <p class="online-note">
+              完全無料・登録不要のサーバーレスP2P対戦（鬼1人 vs 逃走者1人 ＋ 増え鬼AI）。<br>
+              合言葉または招待URLを友達に送って対戦できます（通信環境によっては一部Wi-Fiで繋がらない場合があります）。
+            </p>
+            <div class="online-form-row">
+              <label for="online-nick-input">ニックネーム（12文字まで）</label>
+              <input id="online-nick-input" type="text" maxlength="12" value="${loadNickname()}" placeholder="プレイヤー" />
+            </div>
+            <div class="online-entry-grid">
+              <div class="online-entry-box">
+                <div class="online-box-title">ホストとして部屋を作る</div>
+                <p class="online-box-desc">合言葉を発行し、ルール・制限時間を決めて友達を待ちます。</p>
+                <button id="online-create-btn" class="primary-btn" style="margin-top: 10px;">ルームを作成</button>
+              </div>
+              <div class="online-entry-box">
+                <div class="online-box-title">友達の部屋に参加する</div>
+                <input id="online-code-input" type="text" maxlength="8" placeholder="合言葉（例: K7M4XP）" style="text-transform: uppercase;" />
+                <button id="online-join-btn" class="secondary-btn" style="margin-top: 8px; width: 100%;">合言葉で参加</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
 
-          <div id="chaser-count-row" class="chaser-count-row">
-            <span class="chaser-count-label">追跡者の数</span>
-            <div class="chaser-count-btns">
-              ${[1, 2, 3, 4, 5]
-                .map(
-                  (n) =>
-                    `<button class="count-btn ${n === this.selectedChaserCount ? 'active' : ''}" data-count="${n}">${n}体</button>`
-                )
-                .join('')}
+      <div id="online-lobby-screen" class="screen-overlay hidden">
+        <div class="title-card online-lobby-card">
+          <div class="title-top-row">
+            <div>
+              <div class="title-badge">ONLINE P2P MATCH LOBBY (1vs1 + AI)</div>
+              <h2 style="font-size: 22px; margin-top: 2px;">澄川深夜 オンライン対戦ロビー</h2>
+            </div>
+            <div id="lobby-conn-badge" class="lobby-conn-badge">待機中</div>
+          </div>
+
+          <div class="lobby-code-bar">
+            <div>
+              <div style="font-size: 11px; color: #93c5fd;">合言葉（ルームコード）</div>
+              <div id="lobby-room-code" class="lobby-room-code">------</div>
+            </div>
+            <div class="lobby-copy-btns">
+              <button id="lobby-copy-code-btn" class="icon-btn">合言葉をコピー</button>
+              <button id="lobby-copy-url-btn" class="icon-btn">招待URLをコピー</button>
+            </div>
+          </div>
+          <div id="lobby-copy-hint" class="lobby-copy-hint"></div>
+          <div id="lobby-error-box" class="lobby-error-box hidden"></div>
+
+          <div class="lobby-players-grid">
+            <div class="lobby-player-card">
+              <div class="lobby-player-tag">HOST</div>
+              <div id="lobby-host-name" class="lobby-player-name">ホスト</div>
+              <div id="lobby-host-role" class="lobby-player-role">鬼</div>
+            </div>
+            <div class="lobby-player-card">
+              <div class="lobby-player-tag guest">GUEST</div>
+              <div id="lobby-guest-name" class="lobby-player-name">参加待機中...</div>
+              <div id="lobby-guest-role" class="lobby-player-role">逃走者</div>
             </div>
           </div>
 
-          <div id="survivor-count-row" class="chaser-count-row hidden">
-            <span class="chaser-count-label">逃走者の数（捕まえると仲間鬼に感染）</span>
-            <div class="survivor-count-btns chaser-count-btns">
-              ${[3, 4, 5, 6, 7, 8]
-                .map(
-                  (n) =>
-                    `<button class="count-btn ${n === this.selectedSurvivorCount ? 'active' : ''}" data-surv="${n}">${n}人</button>`
-                )
-                .join('')}
+          <div id="lobby-settings" class="lobby-settings">
+            <div class="chaser-count-row">
+              <span class="chaser-count-label">対戦ルール</span>
+              <div class="chaser-count-btns">
+                <button class="count-btn" data-online-rule="station">澄川駅脱出</button>
+                <button class="count-btn" data-online-rule="survival">時間制限サバイバル</button>
+              </div>
+            </div>
+
+            <div id="lobby-time-row" class="chaser-count-row hidden">
+              <span class="chaser-count-label">制限時間（逃げ切り勝利）</span>
+              <div class="chaser-count-btns">
+                ${SURVIVAL_TIME_OPTIONS.map(
+                  (sec) => `<button class="count-btn" data-online-time="${sec}">${formatSurvivalTimeLabel(sec)}</button>`
+                ).join('')}
+              </div>
+            </div>
+
+            <div class="chaser-count-row">
+              <span class="chaser-count-label">エリア</span>
+              <div class="chaser-count-btns">
+                <button class="count-btn" data-online-area="random">澄川全域</button>
+                <button class="count-btn" data-online-area="sumikawa5">澄川5条</button>
+                <button class="count-btn" data-online-area="hiragishi">平岸通</button>
+              </div>
+            </div>
+
+            <div class="chaser-count-row">
+              <span class="chaser-count-label">街のAI逃走者（増え鬼エサ）</span>
+              <div class="chaser-count-btns">
+                ${ONLINE_AI_SURVIVOR_OPTIONS.map(
+                  (cnt) => `<button class="count-btn" data-online-ai="${cnt}">${cnt}人</button>`
+                ).join('')}
+              </div>
+            </div>
+
+            <div class="chaser-count-row">
+              <span class="chaser-count-label">役職割り当て</span>
+              <div class="chaser-count-btns">
+                <button class="count-btn" data-online-role="host_oni">ホストが鬼</button>
+                <button class="count-btn" data-online-role="host_survivor">ホストが逃走者</button>
+                <button class="count-btn" data-online-role="random">ランダム</button>
+              </div>
             </div>
           </div>
 
-          <div id="controls-box-escape" class="controls-box">
-            <div class="ctrl-item"><kbd>WASD</kbd> 移動 / マウスで視点</div>
-            <div class="ctrl-item"><kbd>Shift</kbd> ダッシュ / <kbd>Ctrl</kbd> しゃがみ</div>
-            <div class="ctrl-item"><kbd>F</kbd> 懐中電灯 / <kbd>E</kbd> 隠れる</div>
-            <div class="ctrl-item"><kbd>Q</kbd> 閃光目くらまし（25秒CT）</div>
-            <div class="ctrl-item"><kbd>V</kbd> FPS/TPS / <kbd>M</kbd> 地図切替</div>
-            <div class="ctrl-item"><kbd>iPad</kbd> 左スティック移動・右スワイプ視点</div>
+          <div class="lobby-footer">
+            <button id="lobby-leave-btn" class="secondary-btn">退出してタイトルへ</button>
+            <button id="lobby-start-btn" class="primary-btn" style="margin-top: 0; flex: 1;" disabled>対戦スタート</button>
           </div>
-
-          <div id="controls-box-oni" class="controls-box hidden">
-            <div class="ctrl-item"><kbd>WASD</kbd> 追跡移動 / <kbd>Shift</kbd> 捕獲ダッシュ</div>
-            <div class="ctrl-item"><kbd>T</kbd> 空間跳躍（55〜80m先 / 35秒CT・着地硬直）</div>
-            <div class="ctrl-item"><kbd>Q</kbd> 気配パルス（物陰の完全隠密は非感知）</div>
-            <div class="ctrl-item"><kbd>F</kbd> 呪縛ビーム（Lv.2解放） / 覚醒即感染（Lv.4）</div>
-            <div class="ctrl-item"><kbd>G</kbd> 仲間指示（自由包囲／駅封鎖／集結）</div>
-            <div class="ctrl-item"><kbd>増え鬼</kbd> 捕獲で速度＆能力強化・過半数捕獲で勝利</div>
-          </div>
-
-          <button id="start-btn" class="primary-btn">澄川の深夜へ出る（スタート）</button>
+          <div id="lobby-wait-hint" class="lobby-wait-hint">相手の参加を待っています...</div>
         </div>
       </div>
 
@@ -256,6 +436,7 @@ export class HudAndScreens {
           <div id="compass-track" class="compass-track"></div>
           <div class="compass-needle">▼</div>
         </div>
+        <div id="online-match-bar" class="online-match-bar hidden"></div>
 
         <!-- 右上：澄川実地図ミニマップ（追跡者は非表示） -->
         <div id="minimap-wrap" class="minimap-wrap">
@@ -310,7 +491,7 @@ export class HudAndScreens {
       <div id="pause-screen" class="screen-overlay hidden">
         <div class="pause-card">
           <h2 style="font-size: 24px; letter-spacing: 0.1em;">PAUSED</h2>
-          <p style="margin-top: 8px; font-size: 13px; color: #9cb2ce;">画面クリックでマウス操作に戻ります</p>
+          <p id="pause-sub-text" style="margin-top: 8px; font-size: 13px; color: #9cb2ce;">画面クリックでマウス操作に戻ります</p>
           <div class="pause-actions">
             <button id="resume-btn" class="primary-btn" style="margin-top: 8px;">逃走を再開する</button>
             <button id="pause-settings-btn" class="secondary-btn">⚙ 設定（音量・感度・画質）</button>
@@ -334,8 +515,9 @@ export class HudAndScreens {
           <div class="setting-row">
             <span>グラフィック品質</span>
             <div class="qual-btns">
-              <button id="set-qual-high" class="count-btn ${this.settings.quality === 'high' ? 'active' : ''}">高（ポスト処理ON）</button>
+              <button id="set-qual-low" class="count-btn ${this.settings.quality === 'low' ? 'active' : ''}">超軽量（対戦推奨）</button>
               <button id="set-qual-med" class="count-btn ${this.settings.quality === 'medium' ? 'active' : ''}">標準（軽量）</button>
+              <button id="set-qual-high" class="count-btn ${this.settings.quality === 'high' ? 'active' : ''}">高（ポスト処理ON）</button>
             </div>
           </div>
           <div class="setting-row">
@@ -361,9 +543,22 @@ export class HudAndScreens {
             </div>
             <div id="result-stats" class="result-stats"></div>
             <div id="result-achievements" class="achievements-strip" style="margin-top: 12px;"></div>
-            <div class="result-actions">
+            <div id="solo-result-actions" class="result-actions">
               <button id="retry-btn" class="primary-btn" style="margin-top: 0; flex: 1;">もう一度プレイ</button>
               <button id="title-btn" class="secondary-btn">タイトルへ</button>
+            </div>
+            <div id="online-result-actions" class="online-result-actions hidden">
+              <div class="result-actions">
+                <button id="online-rematch-swap-btn" class="primary-btn" style="margin-top: 0; flex: 1;">攻守交代して再戦</button>
+                <button id="online-rematch-same-btn" class="secondary-btn">同じ役職で再戦</button>
+              </div>
+              <div class="result-actions" style="margin-top: 8px;">
+                <button id="online-back-lobby-btn" class="secondary-btn" style="flex: 1;">ロビー設定へ戻る</button>
+                <button id="online-leave-result-btn" class="secondary-btn">タイトルへ</button>
+              </div>
+              <div id="online-guest-wait" class="lobby-wait-hint hidden" style="margin-top: 8px;">
+                ホストの再戦選択を待っています...
+              </div>
             </div>
           </div>
           <div style="text-align: center;">
@@ -376,6 +571,14 @@ export class HudAndScreens {
           </div>
         </div>
       </div>
+
+      <div id="online-disconnect-modal" class="screen-overlay hidden" style="z-index: 45;">
+        <div class="settings-card" style="text-align: center;">
+          <h2 style="font-size: 20px; color: #fca5a5;">通信切断</h2>
+          <p id="online-disconnect-msg" style="margin-top: 12px; font-size: 13px; color: #dbe7f6; line-height: 1.6;"></p>
+          <button id="online-disconnect-ok-btn" class="primary-btn" style="margin-top: 18px;">OK</button>
+        </div>
+      </div>
     `;
 
     this.loadingScreen = this.root.querySelector('#loading-screen')!;
@@ -385,8 +588,37 @@ export class HudAndScreens {
     this.achievementsStripEl = this.root.querySelector('#achievements-strip')!;
     this.settingsModalEl = this.root.querySelector('#settings-modal')!;
     this.pauseScreen = this.root.querySelector('#pause-screen')!;
+    this.pauseSubEl = this.root.querySelector('#pause-sub-text')!;
+    this.pauseRetryBtn = this.root.querySelector('#pause-retry-btn') as HTMLButtonElement;
+    this.pauseTitleBtn = this.root.querySelector('#pause-title-btn') as HTMLButtonElement;
     this.resultScreen = this.root.querySelector('#result-screen')!;
     this.hudLayer = this.root.querySelector('#hud-layer')!;
+
+    this.onlineLobbyScreen = this.root.querySelector('#online-lobby-screen')!;
+    this.onlineNickInput = this.root.querySelector('#online-nick-input') as HTMLInputElement;
+    this.onlineCodeInput = this.root.querySelector('#online-code-input') as HTMLInputElement;
+    this.lobbyCodeEl = this.root.querySelector('#lobby-room-code')!;
+    this.lobbyConnBadgeEl = this.root.querySelector('#lobby-conn-badge')!;
+    this.lobbyErrorBoxEl = this.root.querySelector('#lobby-error-box')!;
+    this.lobbyHostNameEl = this.root.querySelector('#lobby-host-name')!;
+    this.lobbyGuestNameEl = this.root.querySelector('#lobby-guest-name')!;
+    this.lobbyHostRoleEl = this.root.querySelector('#lobby-host-role')!;
+    this.lobbyGuestRoleEl = this.root.querySelector('#lobby-guest-role')!;
+    this.lobbySettingsEl = this.root.querySelector('#lobby-settings')!;
+    this.lobbyTimeRowEl = this.root.querySelector('#lobby-time-row')!;
+    this.lobbyStartBtn = this.root.querySelector('#lobby-start-btn') as HTMLButtonElement;
+    this.lobbyWaitHintEl = this.root.querySelector('#lobby-wait-hint')!;
+    this.lobbyCopyHintEl = this.root.querySelector('#lobby-copy-hint')!;
+    this.onlineMatchBarEl = this.root.querySelector('#online-match-bar')!;
+    this.onlineDisconnectModal = this.root.querySelector('#online-disconnect-modal')!;
+    this.onlineDisconnectMsgEl = this.root.querySelector('#online-disconnect-msg')!;
+    this.soloResultActionsEl = this.root.querySelector('#solo-result-actions')!;
+    this.onlineResultActionsEl = this.root.querySelector('#online-result-actions')!;
+    this.onlineRematchSwapBtn = this.root.querySelector('#online-rematch-swap-btn') as HTMLButtonElement;
+    this.onlineRematchSameBtn = this.root.querySelector('#online-rematch-same-btn') as HTMLButtonElement;
+    this.onlineBackLobbyBtn = this.root.querySelector('#online-back-lobby-btn') as HTMLButtonElement;
+    this.onlineGuestWaitEl = this.root.querySelector('#online-guest-wait')!;
+    this.onlineGuestLeaveBtn = this.root.querySelector('#online-leave-result-btn') as HTMLButtonElement;
 
     this.vignetteEl = this.root.querySelector('#danger-vignette')!;
     this.hideFrameEl = this.root.querySelector('#hide-frame')!;
@@ -443,6 +675,8 @@ export class HudAndScreens {
 
     this.setupTouchInputs(handlers);
 
+    const soloConfigWrapEl = this.root.querySelector('#solo-config-wrap')!;
+    const onlineEntryWrapEl = this.root.querySelector('#online-entry-wrap')!;
     const diffGridEl = this.root.querySelector('#escape-diff-grid')!;
     const chaserRowEl = this.root.querySelector('#chaser-count-row')!;
     const survivorRowEl = this.root.querySelector('#survivor-count-row')!;
@@ -456,7 +690,10 @@ export class HudAndScreens {
         this.selectedMode = mode;
         this.root.querySelectorAll('.mode-btn').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
+        const isOnline = mode === 'online';
         const isOni = mode === 'oni';
+        soloConfigWrapEl.classList.toggle('hidden', isOnline);
+        onlineEntryWrapEl.classList.toggle('hidden', !isOnline);
         diffGridEl.classList.toggle('hidden', isOni);
         chaserRowEl.classList.toggle('hidden', isOni);
         survivorRowEl.classList.toggle('hidden', !isOni);
@@ -466,6 +703,95 @@ export class HudAndScreens {
           ? '鬼として澄川の深夜へ出る（スタート）'
           : '澄川の深夜へ出る（スタート）';
       });
+    });
+
+    // オンライン入室・ロビーイベント
+    this.root.querySelector('#online-create-btn')!.addEventListener('click', () => {
+      const nick = saveNickname(this.onlineNickInput.value);
+      this.onlineNickInput.value = nick;
+      handlers.onOnlineCreateRoom?.(nick);
+    });
+    const triggerJoin = () => {
+      const nick = saveNickname(this.onlineNickInput.value);
+      this.onlineNickInput.value = nick;
+      const code = normalizeRoomCode(this.onlineCodeInput.value);
+      this.onlineCodeInput.value = code;
+      handlers.onOnlineJoinRoom?.(code, nick);
+    };
+    this.root.querySelector('#online-join-btn')!.addEventListener('click', triggerJoin);
+    this.onlineCodeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') triggerJoin();
+    });
+
+    const showCopyFeedback = (msg: string) => {
+      this.lobbyCopyHintEl.textContent = msg;
+      setTimeout(() => {
+        if (this.lobbyCopyHintEl.textContent === msg) {
+          this.lobbyCopyHintEl.textContent = '';
+        }
+      }, 2400);
+    };
+    this.root.querySelector('#lobby-copy-code-btn')!.addEventListener('click', () => {
+      const code = this.lobbyCodeEl.textContent || '';
+      if (!code || code === '------') return;
+      void navigator.clipboard?.writeText(code).then(() => showCopyFeedback(`合言葉「${code}」をコピーしました！`));
+    });
+    this.root.querySelector('#lobby-copy-url-btn')!.addEventListener('click', () => {
+      const code = this.lobbyCodeEl.textContent || '';
+      if (!code || code === '------') return;
+      const url = buildInviteUrl(code);
+      void navigator.clipboard?.writeText(url).then(() => showCopyFeedback('招待URLをコピーしました！友達に送ってください'));
+    });
+
+    this.root.querySelectorAll('[data-online-rule]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.latestLobbySnap?.isHost) return;
+        const rule = (btn as HTMLElement).dataset.onlineRule as OnlineRule;
+        handlers.onOnlineConfigChange?.({ rule });
+      });
+    });
+    this.root.querySelectorAll('[data-online-time]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.latestLobbySnap?.isHost) return;
+        const sec = Number((btn as HTMLElement).dataset.onlineTime || 180);
+        handlers.onOnlineConfigChange?.({ timeLimitSec: sec });
+      });
+    });
+    this.root.querySelectorAll('[data-online-area]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.latestLobbySnap?.isHost) return;
+        const area = (btn as HTMLElement).dataset.onlineArea as SpawnArea;
+        handlers.onOnlineConfigChange?.({ area });
+      });
+    });
+    this.root.querySelectorAll('[data-online-ai]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.latestLobbySnap?.isHost) return;
+        const cnt = Number((btn as HTMLElement).dataset.onlineAi || 5);
+        handlers.onOnlineConfigChange?.({ aiSurvivorCount: cnt });
+      });
+    });
+    this.root.querySelectorAll('[data-online-role]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.latestLobbySnap?.isHost) return;
+        const roleAssignment = (btn as HTMLElement).dataset.onlineRole as RoleAssignment;
+        handlers.onOnlineConfigChange?.({ roleAssignment });
+      });
+    });
+
+    this.root.querySelector('#lobby-leave-btn')!.addEventListener('click', () => {
+      handlers.onOnlineLeaveRoom?.();
+    });
+    this.lobbyStartBtn.addEventListener('click', () => {
+      handlers.onOnlineStartMatch?.();
+    });
+
+    this.onlineRematchSwapBtn.addEventListener('click', () => handlers.onOnlineRematch?.(true));
+    this.onlineRematchSameBtn.addEventListener('click', () => handlers.onOnlineRematch?.(false));
+    this.onlineBackLobbyBtn.addEventListener('click', () => handlers.onOnlineReturnLobby?.());
+    this.onlineGuestLeaveBtn.addEventListener('click', () => handlers.onOnlineLeaveRoom?.());
+    this.root.querySelector('#online-disconnect-ok-btn')!.addEventListener('click', () => {
+      this.onlineDisconnectModal.classList.add('hidden');
     });
 
     this.root.querySelectorAll('.area-btn').forEach((btn) => {
@@ -510,8 +836,9 @@ export class HudAndScreens {
     const volLabel = this.root.querySelector('#set-vol-val')!;
     const sensInput = this.root.querySelector('#set-sens') as HTMLInputElement;
     const sensLabel = this.root.querySelector('#set-sens-val')!;
-    const qualHighBtn = this.root.querySelector('#set-qual-high')!;
+    const qualLowBtn = this.root.querySelector('#set-qual-low')!;
     const qualMedBtn = this.root.querySelector('#set-qual-med')!;
+    const qualHighBtn = this.root.querySelector('#set-qual-high')!;
 
     const emitSettings = () => {
       saveGameSettings(this.settings);
@@ -528,16 +855,24 @@ export class HudAndScreens {
       sensLabel.textContent = `${this.settings.mouseSensitivity.toFixed(1)}x`;
       emitSettings();
     });
-    qualHighBtn.addEventListener('click', () => {
-      this.settings.quality = 'high';
-      qualHighBtn.classList.add('active');
-      qualMedBtn.classList.remove('active');
+    const syncQualBtns = () => {
+      qualLowBtn.classList.toggle('active', this.settings.quality === 'low');
+      qualMedBtn.classList.toggle('active', this.settings.quality === 'medium');
+      qualHighBtn.classList.toggle('active', this.settings.quality === 'high');
+    };
+    qualLowBtn.addEventListener('click', () => {
+      this.settings.quality = 'low';
+      syncQualBtns();
       emitSettings();
     });
     qualMedBtn.addEventListener('click', () => {
       this.settings.quality = 'medium';
-      qualMedBtn.classList.add('active');
-      qualHighBtn.classList.remove('active');
+      syncQualBtns();
+      emitSettings();
+    });
+    qualHighBtn.addEventListener('click', () => {
+      this.settings.quality = 'high';
+      syncQualBtns();
       emitSettings();
     });
 
@@ -632,9 +967,12 @@ export class HudAndScreens {
     this.loadingText.textContent = text;
   }
 
+  private activeIsOni = false;
+
   public showTitle(): void {
     this.isPlayingActive = false;
     this.loadingScreen.classList.add('hidden');
+    this.onlineLobbyScreen.classList.add('hidden');
     this.pauseScreen.classList.add('hidden');
     this.resultScreen.classList.add('hidden');
     this.settingsModalEl.classList.add('hidden');
@@ -643,16 +981,135 @@ export class HudAndScreens {
     this.titleScreen.classList.remove('hidden');
   }
 
-  public showPlaying(startAddress: string, mode: GameMode = 'escape'): void {
-    this.activeMode = mode;
-    const isOni = mode === 'oni';
-    this.isPlayingActive = true;
+  public setInitialInviteCode(code: string): void {
+    const clean = normalizeRoomCode(code);
+    if (!clean) return;
+    this.onlineCodeInput.value = clean;
+    const onlineTab = this.root.querySelector('.mode-btn[data-mode="online"]') as HTMLElement | null;
+    onlineTab?.click();
+  }
+
+  public showOnlineLobby(snap: OnlineSessionSnapshot): void {
+    this.isPlayingActive = false;
     this.loadingScreen.classList.add('hidden');
     this.titleScreen.classList.add('hidden');
     this.pauseScreen.classList.add('hidden');
     this.resultScreen.classList.add('hidden');
     this.settingsModalEl.classList.add('hidden');
+    this.hudLayer.classList.add('hidden');
+    this.onlineLobbyScreen.classList.remove('hidden');
+    this.updateOnlineLobby(snap);
+  }
+
+  public updateOnlineLobby(snap: OnlineSessionSnapshot): void {
+    this.latestLobbySnap = snap;
+    this.lobbyCodeEl.textContent = snap.roomCode || '------';
+
+    if (snap.status === 'error') {
+      this.lobbyConnBadgeEl.textContent = '接続エラー';
+      this.lobbyConnBadgeEl.className = 'lobby-conn-badge error';
+      this.lobbyErrorBoxEl.textContent = snap.errorMessage;
+      this.lobbyErrorBoxEl.classList.remove('hidden');
+    } else if (snap.peerConnected) {
+      const pingTxt = snap.pingMs !== null ? ` (${snap.pingMs}ms)` : '';
+      this.lobbyConnBadgeEl.textContent = `接続完了${pingTxt}`;
+      this.lobbyConnBadgeEl.className = 'lobby-conn-badge connected';
+      this.lobbyErrorBoxEl.classList.add('hidden');
+    } else if (snap.status === 'connecting') {
+      this.lobbyConnBadgeEl.textContent = '接続中...';
+      this.lobbyConnBadgeEl.className = 'lobby-conn-badge connecting';
+      this.lobbyErrorBoxEl.classList.add('hidden');
+    } else {
+      this.lobbyConnBadgeEl.textContent = '参加者待機中';
+      this.lobbyConnBadgeEl.className = 'lobby-conn-badge';
+      this.lobbyErrorBoxEl.classList.add('hidden');
+    }
+
+    const hostName = snap.isHost ? snap.localName : snap.remoteName || 'ホスト';
+    const guestName = snap.isHost
+      ? snap.peerConnected
+        ? snap.remoteName || 'ゲスト'
+        : '参加待機中...'
+      : snap.localName;
+    this.lobbyHostNameEl.textContent = `${hostName}${snap.isHost ? '（あなた）' : ''}`;
+    this.lobbyGuestNameEl.textContent = `${guestName}${!snap.isHost ? '（あなた）' : ''}`;
+
+    const roleHostLabel =
+      snap.config.roleAssignment === 'host_oni'
+        ? '鬼（ハンター）'
+        : snap.config.roleAssignment === 'host_survivor'
+          ? '逃走者'
+          : 'ランダム';
+    const roleGuestLabel =
+      snap.config.roleAssignment === 'host_oni'
+        ? '逃走者'
+        : snap.config.roleAssignment === 'host_survivor'
+          ? '鬼（ハンター）'
+          : 'ランダム';
+    this.lobbyHostRoleEl.textContent = roleHostLabel;
+    this.lobbyGuestRoleEl.textContent = roleGuestLabel;
+
+    this.lobbySettingsEl.classList.toggle('readonly', !snap.isHost);
+    this.lobbyTimeRowEl.classList.toggle('hidden', snap.config.rule !== 'survival');
+
+    this.root.querySelectorAll('[data-online-rule]').forEach((el) => {
+      el.classList.toggle('active', (el as HTMLElement).dataset.onlineRule === snap.config.rule);
+    });
+    this.root.querySelectorAll('[data-online-time]').forEach((el) => {
+      el.classList.toggle('active', Number((el as HTMLElement).dataset.onlineTime) === snap.config.timeLimitSec);
+    });
+    this.root.querySelectorAll('[data-online-area]').forEach((el) => {
+      el.classList.toggle('active', (el as HTMLElement).dataset.onlineArea === snap.config.area);
+    });
+    this.root.querySelectorAll('[data-online-ai]').forEach((el) => {
+      el.classList.toggle('active', Number((el as HTMLElement).dataset.onlineAi) === snap.config.aiSurvivorCount);
+    });
+    this.root.querySelectorAll('[data-online-role]').forEach((el) => {
+      el.classList.toggle('active', (el as HTMLElement).dataset.onlineRole === snap.config.roleAssignment);
+    });
+
+    this.lobbyStartBtn.classList.toggle('hidden', !snap.isHost);
+    this.lobbyStartBtn.disabled = !snap.isHost || !snap.peerConnected;
+    if (snap.status === 'error') {
+      this.lobbyWaitHintEl.textContent = '一度タイトルへ戻ってやり直すか、回線を切り替えてみてください。';
+    } else if (snap.isHost) {
+      this.lobbyWaitHintEl.textContent = snap.peerConnected
+        ? '相手が接続されました！「対戦スタート」を押せます。'
+        : '友達に合言葉または招待URLを共有して参加を待っています...';
+    } else {
+      this.lobbyWaitHintEl.textContent = snap.peerConnected
+        ? 'ホストが設定を確認中です。開始までお待ちください...'
+        : 'P2P回線でホストを探しています...';
+    }
+  }
+
+  public showOnlineDisconnect(message: string): void {
+    this.onlineDisconnectMsgEl.textContent = message;
+    this.onlineDisconnectModal.classList.remove('hidden');
+  }
+
+  public showPlaying(
+    startAddress: string,
+    mode: GameMode = 'escape',
+    onlineRole?: 'oni' | 'survivor',
+    onlineConfig?: OnlineRoomConfig
+  ): void {
+    const isOni = mode === 'oni' || (mode === 'online' && onlineRole === 'oni');
+    this.activeIsOni = isOni;
+    this.isPlayingActive = true;
+    this.lastStatusHtml = '';
+    this.lastCompassHtml = '';
+    this.lastMapDrawAt = 0;
+
+    this.loadingScreen.classList.add('hidden');
+    this.titleScreen.classList.add('hidden');
+    this.onlineLobbyScreen.classList.add('hidden');
+    this.pauseScreen.classList.add('hidden');
+    this.resultScreen.classList.add('hidden');
+    this.settingsModalEl.classList.add('hidden');
+    this.onlineDisconnectModal.classList.add('hidden');
     this.hudLayer.classList.remove('hidden');
+    this.onlineMatchBarEl.classList.toggle('hidden', mode !== 'online');
     this.mapViewMode = 'mini';
     this.syncMapVisibility();
     this.syncTouchUiVisibility();
@@ -664,13 +1121,34 @@ export class HudAndScreens {
     this.touchOniBeamBtn.classList.toggle('hidden', !isOni);
     this.touchOniOrderBtn.classList.toggle('hidden', !isOni);
 
-    this.introTimeEl.textContent = '202X年1月 午前 02:14 ― 札幌市南区 澄川';
-    this.introLineEl.textContent = isOni
-      ? '終電へ急ぐ逃走者たちを、雪の闇からすべて狩り尽くせ……'
-      : '終電を逃した。雪の夜道で、誰かがこちらを見ている……';
-    this.spawnGoalHintEl.textContent = isOni
-      ? '逃走者が澄川駅へ入る前に捕獲せよ（[T] 跳躍 / [Q] パルス / [F] ビーム / [G] 指示）'
-      : '澄川駅を目指せ（右上の澄川マップ・上部コンパスで方角確認）';
+    this.introTimeEl.textContent =
+      mode === 'online' ? 'ONLINE P2P MATCH ― 札幌市南区 澄川' : '202X年1月 午前 02:14 ― 札幌市南区 澄川';
+    if (mode === 'online' && onlineConfig) {
+      if (isOni) {
+        this.introLineEl.textContent =
+          onlineConfig.rule === 'survival'
+            ? `制限時間 ${formatSurvivalTimeLabel(onlineConfig.timeLimitSec)} 以内に、街に紛れた人間逃走者を捕らえろ！`
+            : '逃走者が澄川駅へ辿り着く前に、街の中から狩り出せ！';
+        this.spawnGoalHintEl.textContent =
+          'AI逃走者を捕獲して仲間を増やし、人間逃走者を追い詰めろ！';
+      } else {
+        this.introLineEl.textContent =
+          onlineConfig.rule === 'survival'
+            ? `AI逃走者に紛れ込み、${formatSurvivalTimeLabel(onlineConfig.timeLimitSec)} 間 鬼から逃げ切れ！`
+            : 'AI逃走者に紛れ込み、鬼の追跡をかわして澄川駅へ脱出せよ！';
+        this.spawnGoalHintEl.textContent =
+          onlineConfig.rule === 'survival'
+            ? `制限時間（${formatSurvivalTimeLabel(onlineConfig.timeLimitSec)}）逃げ切れば勝利！物陰 [E]・閃光 [Q] を駆使せよ`
+            : '澄川駅を目指せ！（[Q] 閃光 / [E] 隠れる で鬼を欺け）';
+      }
+    } else {
+      this.introLineEl.textContent = isOni
+        ? '終電へ急ぐ逃走者たちを、雪の闇からすべて狩り尽くせ……'
+        : '終電を逃した。雪の夜道で、誰かがこちらを見ている……';
+      this.spawnGoalHintEl.textContent = isOni
+        ? '逃走者が澄川駅へ入る前に捕獲せよ（[T] 跳躍 / [Q] パルス / [F] ビーム / [G] 指示）'
+        : '澄川駅を目指せ（右上の澄川マップ・上部コンパスで方角確認）';
+    }
 
     this.cinematicIntroEl.classList.remove('hidden');
     this.cinematicIntroEl.style.opacity = '1';
@@ -682,9 +1160,14 @@ export class HudAndScreens {
     this.bannerTimer = 4.6;
   }
 
-  public showPause(visible: boolean): void {
-    this.isPlayingActive = !visible;
+  public showPause(visible: boolean, isOnline = false): void {
+    this.isPlayingActive = isOnline ? true : !visible;
     this.pauseScreen.classList.toggle('hidden', !visible);
+    this.pauseRetryBtn.classList.toggle('hidden', isOnline);
+    this.pauseSubEl.textContent = isOnline
+      ? 'オンライン対戦中（裏で試合は進行しています）'
+      : '画面クリックでマウス操作に戻ります';
+    this.pauseTitleBtn.textContent = isOnline ? '対戦を退出してタイトルへ' : 'タイトルへ戻る';
   }
 
   private enableTouchMode(): void {
@@ -813,7 +1296,7 @@ export class HudAndScreens {
       'touchstart',
       (e) => {
         e.preventDefault();
-        if (this.activeMode === 'oni') handlers.onTouchOniPulse();
+        if (this.activeIsOni) handlers.onTouchOniPulse();
         else handlers.onTouchFlashStrobe();
       },
       { passive: false }
@@ -948,7 +1431,8 @@ export class HudAndScreens {
     adrenalineActive = false,
     anyChaserSeeing = false,
     anyChaserStunned = false,
-    oniState?: OniHudState
+    oniState?: OniHudState,
+    onlineState?: OnlineHudState
   ): void {
     if (this.flashOverlayAlpha > 0) {
       this.flashOverlayAlpha = Math.max(0, this.flashOverlayAlpha - dt * 2.4);
@@ -979,12 +1463,33 @@ export class HudAndScreens {
       }
     }
 
+    // オンライン試合ステータスバー更新
+    if (onlineState) {
+      const roleLabel = onlineState.localRole === 'oni' ? 'あなた：鬼' : 'あなた：逃走者';
+      const pingTxt = onlineState.pingMs !== null ? `${onlineState.pingMs}ms` : '--ms';
+      let timerHtml = '<span class="online-rule-tag">澄川駅脱出ルール</span>';
+      if (onlineState.rule === 'survival') {
+        const remCeil = Math.max(0, Math.ceil(onlineState.remainingSec));
+        const rm = Math.floor(remCeil / 60);
+        const rs = String(remCeil % 60).padStart(2, '0');
+        const urgent = remCeil <= 30 ? 'urgent' : '';
+        timerHtml = `<span class="online-timer-tag ${urgent}">残り ${rm}:${rs}</span>`;
+      }
+      const nextBar = `${timerHtml}<span>${roleLabel}</span><span>vs ${onlineState.opponentName} (${pingTxt})</span>`;
+      if (this.onlineMatchBarEl.innerHTML !== nextBar) {
+        this.onlineMatchBarEl.innerHTML = nextBar;
+      }
+    }
+
     // 逃走ステータス＆戦術ヒントバナー更新
     let statusMsg = '';
     let statusTone: 'danger' | 'safe' | 'flash' = 'danger';
     if (this.chaseToastTimer > 0 && this.chaseToastText) {
       statusMsg = this.chaseToastText;
       statusTone = this.chaseToastTone;
+    } else if (onlineState && onlineState.snareTimer > 0.05) {
+      statusMsg = `呪縛ビーム被弾中！あと ${onlineState.snareTimer.toFixed(1)}s 足止め（隠れ不可）`;
+      statusTone = 'danger';
     } else if (oniState) {
       if (oniState.stunTimer > 0) {
         statusMsg = '逃走者の閃光を浴びた！少しひるんでいる…';
@@ -1024,15 +1529,24 @@ export class HudAndScreens {
     // 1. 左上・現在地パネル更新
     this.locAddrEl.textContent = `札幌市${location.address}`;
     this.locSubEl.textContent = `${location.nearestRoad} ／ 最寄: ${location.nearestLandmark}`;
-    this.locGoalEl.textContent = oniState
-      ? `狩り：残り ${oniState.survivorsRemaining}人 ／ 仲間鬼 ${oniState.allyCount}体 ／ 駅脱出 ${oniState.escapedCount}人`
-      : `目標：澄川駅（${location.stationDirectionLabel}へ 約 ${location.stationDist}m）`;
+    if (onlineState && onlineState.rule === 'survival' && !oniState) {
+      const remCeil = Math.max(0, Math.ceil(onlineState.remainingSec));
+      const rm = Math.floor(remCeil / 60);
+      const rs = String(remCeil % 60).padStart(2, '0');
+      this.locGoalEl.textContent = `目標：残り ${rm}:${rs} 逃げ切れ！（時間制限サバイバル）`;
+    } else {
+      this.locGoalEl.textContent = oniState
+        ? `狩り：残り ${oniState.survivorsRemaining}人 ／ 仲間鬼 ${oniState.allyCount}体 ／ 駅脱出 ${oniState.escapedCount}人`
+        : `目標：澄川駅（${location.stationDirectionLabel}へ 約 ${location.stationDist}m）`;
+    }
 
     // 2. 上部中央・方位コンパス更新
     this.updateCompass(playerX, playerZ, playerYaw, oniState);
 
-    // 3. 右上ミニマップ／全体マップ更新
-    if (this.mapDataRef && this.baseMapCanvas) {
+    // 3. 右上ミニマップ／全体マップ更新（約15fpsへスロットル）
+    const nowMs = performance.now();
+    if (this.mapDataRef && this.baseMapCanvas && nowMs - this.lastMapDrawAt >= 66) {
+      this.lastMapDrawAt = nowMs;
       if (this.mapViewMode === 'mini') {
         this.drawMiniMap(playerX, playerZ, playerYaw, oniState);
         this.minimapCaptionEl.textContent = `${location.address} [M] 拡大`;
@@ -1048,7 +1562,7 @@ export class HudAndScreens {
     if (!oniState && hidingLabel) {
       this.promptEl.textContent = `[E] ${hidingLabel} から出る`;
       this.promptEl.classList.remove('hidden');
-    } else if (!oniState && nearbyHideLabel) {
+    } else if (!oniState && nearbyHideLabel && (!onlineState || onlineState.snareTimer <= 0)) {
       this.promptEl.textContent = `[E] ${nearbyHideLabel} に隠れる`;
       this.promptEl.classList.remove('hidden');
     } else {
@@ -1070,13 +1584,15 @@ export class HudAndScreens {
         : oniState.beamCooldown > 0.2
           ? `${Math.ceil(oniState.beamCooldown)}s`
           : oniState.beamAwakened
-            ? '即感染OK'
+            ? oniState.isOnlinePvP
+              ? '4s拘束OK'
+              : '即感染OK'
             : '準備完了';
       const beamReady = oniState.beamUnlocked && oniState.beamCooldown <= 0.2;
       const orderTxt =
         oniState.oniOrder === 'defend_station' ? '駅封鎖' : oniState.oniOrder === 'regroup' ? '集結' : '自由包囲';
 
-      this.statusEl.innerHTML = [
+      const nextStatusHtml = [
         `<span class="hud-pill ready">感染Lv.${oniState.oniLevel}</span>`,
         `<span class="hud-pill ${oniState.teleportCooldown <= 0.2 ? 'ready' : ''}">[T] 空間跳躍: ${warpTxt}</span>`,
         `<span class="hud-pill ${oniState.pulseCooldown <= 0.2 ? 'ready' : ''}">[Q] 気配パルス: ${pulseTxt}</span>`,
@@ -1085,6 +1601,10 @@ export class HudAndScreens {
         `<span class="hud-pill">[V] ${viewMode.toUpperCase()}</span>`,
         `<span class="hud-pill">[M] 地図: ${mapLabel}</span>`,
       ].join('');
+      if (nextStatusHtml !== this.lastStatusHtml) {
+        this.lastStatusHtml = nextStatusHtml;
+        this.statusEl.innerHTML = nextStatusHtml;
+      }
 
       if (this.touchModeEnabled) {
         this.touchViewBtn.textContent = `視点${viewMode.toUpperCase()}`;
@@ -1124,7 +1644,14 @@ export class HudAndScreens {
     ];
     if (isCrouching) pills.push(`<span class="hud-pill">しゃがみ</span>`);
     if (adrenalineActive) pills.push(`<span class="hud-pill adrenaline">アドレナリン</span>`);
-    this.statusEl.innerHTML = pills.join('');
+    if (onlineState && onlineState.snareTimer > 0.05) {
+      pills.push(`<span class="hud-pill snare">呪縛足止め ${onlineState.snareTimer.toFixed(1)}s</span>`);
+    }
+    const nextSurvStatusHtml = pills.join('');
+    if (nextSurvStatusHtml !== this.lastStatusHtml) {
+      this.lastStatusHtml = nextSurvStatusHtml;
+      this.statusEl.innerHTML = nextSurvStatusHtml;
+    }
 
     // タッチUI状態同期
     if (this.touchModeEnabled) {
@@ -1138,6 +1665,11 @@ export class HudAndScreens {
       const canHide = Boolean(hidingLabel || nearbyHideLabel);
       this.touchHideBtn.classList.toggle('available', canHide);
       this.touchHideBtn.textContent = hidingLabel ? '外へ出る' : nearbyHideLabel ? '隠れる' : '隠れる';
+    }
+
+    if (onlineState && onlineState.snareTimer > 0.05) {
+      this.vignetteEl.style.boxShadow = 'inset 0 0 130px rgba(192, 38, 211, 0.52)';
+      return;
     }
 
     let danger = 0;
@@ -1194,7 +1726,11 @@ export class HudAndScreens {
       }
     }
 
-    this.compassTrackEl.innerHTML = items.join('');
+    const nextCompassHtml = items.join('');
+    if (nextCompassHtml !== this.lastCompassHtml) {
+      this.lastCompassHtml = nextCompassHtml;
+      this.compassTrackEl.innerHTML = nextCompassHtml;
+    }
   }
 
   private buildOffscreenBaseMap(mapData: MapData): void {
@@ -1504,11 +2040,67 @@ export class HudAndScreens {
     this.isPlayingActive = false;
     this.hudLayer.classList.add('hidden');
     this.pauseScreen.classList.add('hidden');
+    this.onlineLobbyScreen.classList.add('hidden');
     this.resultScreen.classList.remove('hidden');
 
     const mins = Math.floor(result.elapsedSec / 60);
     const secs = (result.elapsedSec % 60).toFixed(1).padStart(4, '0');
     const newBadge = result.isNewBest ? `<span class="new-best-pill">NEW RECORD!</span>` : '';
+
+    if (result.online) {
+      const on = result.online;
+      const localWon = on.winner === on.localRole;
+      const winnerName = localWon ? on.localName : on.opponentName;
+      const ruleText =
+        on.rule === 'survival'
+          ? `時間制限サバイバル（${formatSurvivalTimeLabel(on.timeLimitSec)}）`
+          : '澄川駅脱出ルール';
+      const reasonText =
+        on.reason === 'caught_by_oni'
+          ? '鬼プレイヤーが逃走者を捕獲！'
+          : on.reason === 'caught_by_ally'
+            ? '感染した仲間AI鬼が逃走者を捕獲！'
+            : on.reason === 'escaped_station'
+              ? '逃走者が地下鉄澄川駅へ脱出！'
+              : `逃走者が制限時間（${formatSurvivalTimeLabel(on.timeLimitSec)}）を逃げ切った！`;
+
+      this.resultTitleEl.textContent = localWon
+        ? `VICTORY ― ${on.localRole === 'oni' ? '鬼の勝利！' : '逃走成功！'}`
+        : `DEFEAT ― ${winnerName} の勝利`;
+      this.resultTitleEl.className = `result-title ${localWon ? 'escaped' : 'caught'}`;
+      this.resultSubEl.textContent = reasonText;
+      this.resultRankEl.textContent = localWon ? 'WIN' : 'LOSE';
+      this.resultRankEl.className = `result-rank-badge ${localWon ? 'rank-S' : ''}`;
+
+      const myRoleJa = on.localRole === 'oni' ? '鬼（ハンター）' : '逃走者';
+      const opRoleJa = on.opponentRole === 'oni' ? '鬼（ハンター）' : '逃走者';
+      this.resultStatsEl.innerHTML = `
+        <div>ルール：<strong>${ruleText}</strong> ／ 試合時間：<strong>${mins}:${secs}</strong></div>
+        <div>あなた：<strong>${on.localName}（${myRoleJa}）</strong> ／ 相手：<strong>${on.opponentName}（${opRoleJa}）</strong></div>
+        <div>AI感染数：<strong>${result.infectedCount ?? 0}人</strong> ／ AI駅脱出：<strong>${result.escapedCount ?? 0}人</strong> ／ 移動距離：<strong>${Math.round(result.distanceMeters)}m</strong></div>
+        <div>スタート地点：<strong>札幌市${result.startAddress}</strong></div>
+      `;
+      this.resultLegendEl.innerHTML = `
+        <span style="color: #38bdf8;">■ あなた</span> ／
+        <span style="color: #f87171;">■ 鬼・仲間鬼</span> ／
+        <span style="color: #fbbf24;">■ 逃走者</span> ／
+        <span style="color: #34d399;">● 澄川駅</span>
+      `;
+      this.resultAchEl.innerHTML = '';
+
+      this.soloResultActionsEl.classList.add('hidden');
+      this.onlineResultActionsEl.classList.remove('hidden');
+      this.onlineRematchSwapBtn.classList.toggle('hidden', !on.isHost);
+      this.onlineRematchSameBtn.classList.toggle('hidden', !on.isHost);
+      this.onlineBackLobbyBtn.classList.toggle('hidden', !on.isHost);
+      this.onlineGuestWaitEl.classList.toggle('hidden', on.isHost);
+
+      this.drawResultTrailMap(result, mapData);
+      return;
+    }
+
+    this.soloResultActionsEl.classList.remove('hidden');
+    this.onlineResultActionsEl.classList.add('hidden');
     const isVictory = result.outcome === 'escaped' || result.outcome === 'oni_win';
 
     if (result.outcome === 'escaped') {

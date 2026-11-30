@@ -1,6 +1,22 @@
 export type Difficulty = 'normal' | 'hard' | 'nightmare';
-export type GameMode = 'escape' | 'oni';
+export type GameMode = 'escape' | 'oni' | 'online';
 export type SpawnArea = 'random' | 'sumikawa5' | 'hiragishi';
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export type OnlineRule = 'station' | 'survival';
+export type OnlineWinReason = 'caught_by_oni' | 'caught_by_ally' | 'escaped_station' | 'survived_time';
+
+export interface OnlineResultSummary {
+  rule: OnlineRule;
+  timeLimitSec: number;
+  winner: 'oni' | 'survivor';
+  reason: OnlineWinReason;
+  localRole: 'oni' | 'survivor';
+  opponentRole: 'oni' | 'survivor';
+  localName: string;
+  opponentName: string;
+  isHost: boolean;
+}
 
 export type AchievementId =
   | 'first_escape'
@@ -223,19 +239,27 @@ export interface GameResult {
   escapedCount?: number;
   eventMarkers?: GameEventMarker[];
   newlyUnlocked?: AchievementId[];
+  online?: OnlineResultSummary;
 }
 
 export interface GameSettings {
   masterVolume: number;
   mouseSensitivity: number;
-  quality: 'high' | 'medium';
+  quality: GraphicsQuality;
   cameraShake: 'mild' | 'off';
+}
+
+function getDefaultQuality(): GraphicsQuality {
+  if (typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0)) {
+    return 'low';
+  }
+  return 'medium';
 }
 
 export const DEFAULT_GAME_SETTINGS: GameSettings = {
   masterVolume: 0.85,
   mouseSensitivity: 1.0,
-  quality: 'high',
+  quality: getDefaultQuality(),
   cameraShake: 'mild',
 };
 
@@ -260,7 +284,10 @@ export function loadGameSettings(): GameSettings {
       masterVolume: typeof parsed.masterVolume === 'number' ? Math.max(0, Math.min(1, parsed.masterVolume)) : 0.85,
       mouseSensitivity:
         typeof parsed.mouseSensitivity === 'number' ? Math.max(0.4, Math.min(2.2, parsed.mouseSensitivity)) : 1.0,
-      quality: parsed.quality === 'medium' ? 'medium' : 'high',
+      quality:
+        parsed.quality === 'low' || parsed.quality === 'medium' || parsed.quality === 'high'
+          ? parsed.quality
+          : DEFAULT_GAME_SETTINGS.quality,
       cameraShake: parsed.cameraShake === 'off' ? 'off' : 'mild',
     };
   } catch {

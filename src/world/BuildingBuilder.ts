@@ -74,10 +74,20 @@ export function buildBuildings(
   buildingPartsGltf?: GLTF | null
 ): void {
   const goal = mapData.getGoalPosition();
+  const { minX, maxX, minZ, maxZ } = mapData.bounds;
+  const spanX = Math.max(1, maxX - minX);
+  const spanZ = Math.max(1, maxZ - minZ);
+  const CHUNKS = 4;
+
+  const getChunkId = (cx: number, cz: number): number => {
+    const ix = Math.max(0, Math.min(CHUNKS - 1, Math.floor(((cx - minX) / spanX) * CHUNKS)));
+    const iz = Math.max(0, Math.min(CHUNKS - 1, Math.floor(((cz - minZ) / spanZ) * CHUNKS)));
+    return iz * CHUNKS + ix;
+  };
 
   const wallBatches = new Map<string, THREE.BufferGeometry[]>();
-  const pushWallGeo = (cat: RenderCategory, variant: number, geo: THREE.BufferGeometry) => {
-    const key = `${cat}:${variant}`;
+  const pushWallGeo = (chunkId: number, cat: RenderCategory, variant: number, geo: THREE.BufferGeometry) => {
+    const key = `${chunkId}:${cat}:${variant}`;
     let arr = wallBatches.get(key);
     if (!arr) {
       arr = [];
@@ -85,9 +95,9 @@ export function buildBuildings(
     }
     arr.push(geo);
   };
-  const foundationGeos: THREE.BufferGeometry[] = [];
-  const snowRoofGeos: THREE.BufferGeometry[] = [];
-  const metalRoofGeos: THREE.BufferGeometry[] = [];
+  const foundationChunks: THREE.BufferGeometry[][] = Array.from({ length: CHUNKS * CHUNKS }, () => []);
+  const snowRoofChunks: THREE.BufferGeometry[][] = Array.from({ length: CHUNKS * CHUNKS }, () => []);
+  const metalRoofChunks: THREE.BufferGeometry[][] = Array.from({ length: CHUNKS * CHUNKS }, () => []);
   const storeFrameGeos: THREE.BufferGeometry[] = [];
   const storeInteriorGeos: THREE.BufferGeometry[] = [];
   const storeGlassGeos: THREE.BufferGeometry[] = [];
@@ -124,6 +134,7 @@ export function buildBuildings(
       continue;
     }
 
+    const chunkId = getChunkId(cx, cz);
     const poly = ensureCCW(b.polygon);
     let minGround = Infinity;
     let maxGround = -Infinity;
@@ -137,7 +148,7 @@ export function buildBuildings(
     const bodyBottom = maxGround + 0.45;
     const topY = maxGround + b.height;
 
-    foundationGeos.push(normalizeGeo(createWallGeometry(poly, foundationBottom, bodyBottom, 1, 1)));
+    foundationChunks[chunkId].push(normalizeGeo(createWallGeometry(poly, foundationBottom, bodyBottom, 1, 1)));
 
     const cat: RenderCategory = b.category;
     const palette =
@@ -163,13 +174,13 @@ export function buildBuildings(
     const vCount = VARIANT_COUNT[cat];
     const variantIdx = idx % vCount;
     const wallGeo = createWallGeometry(poly, bodyBottom, topY, cat === 'school' ? 12.0 : 8.2, vRepeat);
-    pushWallGeo(cat, variantIdx, normalizeGeoWithColor(wallGeo, color));
+    pushWallGeo(chunkId, cat, variantIdx, normalizeGeoWithColor(wallGeo, color));
 
     if (b.roofType === 'gable' && cat === 'house' && b.height >= 4.5) {
       const gable = createGableRoofGeometries(poly, cx, cz, topY);
-      metalRoofGeos.push(normalizeGeo(gable.trimGeo));
-      snowRoofGeos.push(normalizeGeo(gable.snowGeo));
-      pushWallGeo('house', variantIdx, normalizeGeoWithColor(gable.gableWallGeo, color));
+      metalRoofChunks[chunkId].push(normalizeGeo(gable.trimGeo));
+      snowRoofChunks[chunkId].push(normalizeGeo(gable.snowGeo));
+      pushWallGeo(chunkId, 'house', variantIdx, normalizeGeoWithColor(gable.gableWallGeo, color));
     } else {
       const roofShape = new THREE.Shape();
       poly.forEach(([px, pz], pIdx) => {
@@ -180,27 +191,17 @@ export function buildBuildings(
       });
       roofShape.closePath();
 
-      const parapetGeo = new THREE.ExtrudeGeometry(roofShape, {
-        depth: 0.32,
+      // フラット屋根はベベルなし単一押し出しにして頂点数・ポリゴン数を約70%削減
+      const snowCapGeo = new THREE.ExtrudeGeometry(roofShape, {
+        depth: 0.36,
         bevelEnabled: false,
       });
-      parapetGeo.rotateX(-Math.PI / 2);
-      parapetGeo.translate(0, topY, 0);
-      metalRoofGeos.push(normalizeGeo(parapetGeo));
-
-      const snowCapGeo = new THREE.ExtrudeGeometry(roofShape, {
-        depth: 0.28,
-        bevelEnabled: true,
-        bevelThickness: 0.14,
-        bevelSize: -0.1,
-        bevelSegments: 1,
-      });
       snowCapGeo.rotateX(-Math.PI / 2);
-      snowCapGeo.translate(0, topY + 0.3, 0);
-      snowRoofGeos.push(normalizeGeo(snowCapGeo));
+      snowCapGeo.translate(0, topY, 0);
+      snowRoofChunks[chunkId].push(normalizeGeo(snowCapGeo));
 
-      if (buildingPartsGltf && ventMats.length < 240 && idx % 3 === 0) {
-        pushProp(ventMats, cx + 0.4, topY + 0.56, cz - 0.3, (idx % 4) * (Math.PI / 2));
+      if (buildingPartsGltf && ventMats.length < 110 && idx % 5 === 0) {
+        pushProp(ventMats, cx + 0.4, topY + 0.42, cz - 0.3, (idx % 4) * (Math.PI / 2));
       }
     }
 
@@ -217,7 +218,7 @@ export function buildBuildings(
       }
       edges.sort((a, b) => b.len - a.len);
 
-      if (edges.length > 0 && (cat === 'house' || cat === 'low_apt') && porchMats.length < 220 && idx % 2 === 0) {
+      if (edges.length > 0 && (cat === 'house' || cat === 'low_apt') && porchMats.length < 100 && idx % 3 === 0) {
         const e = edges[0];
         if (e.len >= 4.2) {
           const mx = (e.ax + e.bx) * 0.5 + e.nx * 0.03;
@@ -227,7 +228,7 @@ export function buildBuildings(
         }
       }
 
-      if (edges.length > 1 && cat === 'house' && tankMats.length < 220 && idx % 2 === 1) {
+      if (edges.length > 1 && cat === 'house' && tankMats.length < 100 && idx % 3 === 1) {
         const e = edges[1];
         const mx = (e.ax + e.bx) * 0.5 + e.nx * 0.04;
         const mz = (e.az + e.bz) * 0.5 + e.nz * 0.04;
@@ -238,8 +239,8 @@ export function buildBuildings(
       if (
         edges.length > 1 &&
         (cat === 'house' || cat === 'apartments' || cat === 'commercial') &&
-        acMats.length < 260 &&
-        idx % 3 === 0
+        acMats.length < 120 &&
+        idx % 4 === 0
       ) {
         const e = edges[edges.length > 2 ? 2 : 1];
         const mx = e.ax + (e.bx - e.ax) * 0.35 + e.nx * 0.03;
@@ -248,15 +249,15 @@ export function buildBuildings(
         pushProp(acMats, mx, gy, mz, e.yaw);
       }
 
-      if ((cat === 'apartments' || cat === 'low_apt') && wallH >= 6.0 && balconyMats.length < 260) {
-        const floors = Math.min(3, Math.floor((wallH - 2.6) / 3.0));
-        for (const e of edges.slice(0, 2)) {
+      if ((cat === 'apartments' || cat === 'low_apt') && wallH >= 6.0 && balconyMats.length < 120) {
+        const floors = Math.min(2, Math.floor((wallH - 2.6) / 3.0));
+        for (const e of edges.slice(0, 1)) {
           if (e.len < 4.5) continue;
           const ts = e.len >= 9.0 ? [0.3, 0.7] : [0.5];
           for (const t of ts) {
             const mx = e.ax + (e.bx - e.ax) * t + e.nx * 0.02;
             const mz = e.az + (e.bz - e.az) * t + e.nz * 0.02;
-            for (let fl = 0; fl < floors && balconyMats.length < 260; fl++) {
+            for (let fl = 0; fl < floors && balconyMats.length < 120; fl++) {
               pushProp(balconyMats, mx, bodyBottom + 2.8 + fl * 3.0, mz, e.yaw);
             }
           }
@@ -265,7 +266,7 @@ export function buildBuildings(
     }
 
     const isHiragishiShop = !b.brand && cat === 'commercial' && cx >= -185 && cx <= 25;
-    if ((b.brand || (isHiragishiShop && heroShopCount < 28)) && wallH >= 3.0) {
+    if ((b.brand || (isHiragishiShop && heroShopCount < 16)) && wallH >= 3.0) {
       appendHeroStorefrontGeos(
         poly,
         maxGround,
@@ -284,32 +285,36 @@ export function buildBuildings(
     }
   }
 
-  if (foundationGeos.length > 0) {
-    const mergedFound = mergeGeometries(foundationGeos, false);
+  // マテリアルを全チャンクで共有し、4×4空間チャンクごとにメッシュ生成（フラスタムカリング有効化）
+  const fPbr = textures.getFoundationPBR();
+  const foundationMat = new THREE.MeshStandardMaterial({
+    map: fPbr.map,
+    normalMap: fPbr.normalMap,
+    roughnessMap: fPbr.roughnessMap,
+    roughness: 1.0,
+  });
+  for (const list of foundationChunks) {
+    if (list.length === 0) continue;
+    const mergedFound = mergeGeometries(list, false);
     if (mergedFound) {
-      const fPbr = textures.getFoundationPBR();
-      const fMat = new THREE.MeshStandardMaterial({
-        map: fPbr.map,
-        normalMap: fPbr.normalMap,
-        roughnessMap: fPbr.roughnessMap,
-        roughness: 1.0,
-      });
-      const mesh = new THREE.Mesh(mergedFound, fMat);
+      const mesh = new THREE.Mesh(mergedFound, foundationMat);
       mesh.receiveShadow = true;
       scene.add(mesh);
     }
-    foundationGeos.forEach((g) => g.dispose());
+    list.forEach((g) => g.dispose());
   }
 
+  const wallMatCache = new Map<string, THREE.MeshStandardMaterial>();
   for (const [key, list] of wallBatches.entries()) {
     if (list.length === 0) continue;
-    const [catStr, varStr] = key.split(':');
+    const [, catStr, varStr] = key.split(':');
     const cat = catStr as RenderCategory;
     const variant = Number(varStr) || 0;
-    const merged = mergeGeometries(list, false);
-    if (merged) {
+    const matKey = `${cat}:${variant}`;
+    let mat = wallMatCache.get(matKey);
+    if (!mat) {
       const pbr = textures.getBuildingPBR(cat, variant);
-      const mat = new THREE.MeshStandardMaterial({
+      mat = new THREE.MeshStandardMaterial({
         map: pbr.map,
         normalMap: pbr.normalMap,
         normalScale: new THREE.Vector2(0.92, 0.92),
@@ -322,8 +327,12 @@ export function buildBuildings(
         metalness: 0.1,
         envMapIntensity: 1.5,
       });
+      wallMatCache.set(matKey, mat);
+    }
+    const merged = mergeGeometries(list, false);
+    if (merged) {
       const mesh = new THREE.Mesh(merged, mat);
-      mesh.castShadow = true;
+      mesh.castShadow = false;
       mesh.receiveShadow = true;
       scene.add(mesh);
     }
@@ -409,34 +418,36 @@ export function buildBuildings(
     storeGroundGlowGeos.forEach((g) => g.dispose());
   }
 
-  if (metalRoofGeos.length > 0) {
-    const mergedMetal = mergeGeometries(metalRoofGeos, false);
+  const metalMat = new THREE.MeshStandardMaterial({
+    color: 0x2f3640,
+    roughness: 0.55,
+    metalness: 0.35,
+  });
+  for (const list of metalRoofChunks) {
+    if (list.length === 0) continue;
+    const mergedMetal = mergeGeometries(list, false);
     if (mergedMetal) {
-      const metalMat = new THREE.MeshStandardMaterial({
-        color: 0x2f3640,
-        roughness: 0.55,
-        metalness: 0.35,
-      });
       scene.add(new THREE.Mesh(mergedMetal, metalMat));
     }
-    metalRoofGeos.forEach((g) => g.dispose());
+    list.forEach((g) => g.dispose());
   }
 
-  if (snowRoofGeos.length > 0) {
-    const mergedRoofs = mergeGeometries(snowRoofGeos, false);
+  const snowPbr = textures.getSnowPBR();
+  const roofMat = new THREE.MeshStandardMaterial({
+    map: snowPbr.map,
+    normalMap: snowPbr.normalMap,
+    color: 0xdce8f8,
+    roughness: 0.9,
+  });
+  for (const list of snowRoofChunks) {
+    if (list.length === 0) continue;
+    const mergedRoofs = mergeGeometries(list, false);
     if (mergedRoofs) {
-      const snowPbr = textures.getSnowPBR();
-      const roofMat = new THREE.MeshStandardMaterial({
-        map: snowPbr.map,
-        normalMap: snowPbr.normalMap,
-        color: 0xdce8f8,
-        roughness: 0.9,
-      });
       const roofMesh = new THREE.Mesh(mergedRoofs, roofMat);
       roofMesh.receiveShadow = true;
       scene.add(roofMesh);
     }
-    snowRoofGeos.forEach((g) => g.dispose());
+    list.forEach((g) => g.dispose());
   }
 
   if (buildingPartsGltf) {
