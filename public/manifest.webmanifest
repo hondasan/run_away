@@ -1,0 +1,19 @@
+{
+  "name": "SUMIKAWA ESCAPE ― 澄川深夜脱出 ―",
+  "short_name": "澄川脱出",
+  "description": "札幌市南区・澄川の雪夜を舞台にしたサーバーレスP2Pオンライン鬼ごっこホラーゲーム",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#04070d",
+  "theme_color": "#08101e",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

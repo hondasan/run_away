@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { createWornDisguiseGroup } from '../core/DisguiseMaskBuilder';
 
 const COAT_TINTS = [0x9eb8d8, 0x8fb8a0, 0xc29e82, 0xa8aebc, 0xc48b92, 0x8eb8c2, 0xb8b288, 0x9aa4c8];
 const BEANIE_TINTS = [0x883038, 0x2a5448, 0x5c422c, 0x3b4458, 0x7a2a48, 0x265266, 0x625828, 0x463a68];
@@ -13,6 +14,7 @@ export class SurvivorMesh {
   private readonly beamMesh: THREE.Mesh;
   private readonly pulseRing: THREE.Mesh;
   private readonly snareRing: THREE.Mesh;
+  private readonly disguiseGroup: THREE.Group;
   private lodAnimAccum = 0;
 
   constructor(variant: number, playerGltf?: GLTF | null) {
@@ -108,6 +110,9 @@ export class SurvivorMesh {
     this.snareRing.position.y = 0.22;
     this.snareRing.visible = false;
     this.group.add(this.snareRing);
+
+    this.disguiseGroup = createWornDisguiseGroup();
+    this.group.add(this.disguiseGroup);
   }
 
   private tintMaterial(mat: THREE.Material, coatTint: number, hatTint: number): THREE.Material {
@@ -133,16 +138,31 @@ export class SurvivorMesh {
     flashlightOn: boolean,
     pulseVisible: boolean,
     isSnared = false,
-    camDist = 0
+    camDist = 0,
+    isDisguised = false
   ): void {
     if (camDist > 95) {
       this.group.visible = false;
       return;
     }
+    this.group.visible = true;
 
     this.group.position.set(x, y, z);
     this.group.rotation.y = yaw;
-    this.beamMesh.visible = flashlightOn && !crouching;
+    this.beamMesh.visible = flashlightOn && !crouching && !isDisguised;
+    this.disguiseGroup.visible = isDisguised;
+    if (isDisguised) {
+      const tNow = performance.now();
+      const maskPivot = this.disguiseGroup.getObjectByName('disguise_mask_pivot');
+      if (maskPivot) {
+        maskPivot.rotation.z = Math.sin(tNow * 0.009) * 0.14;
+      }
+      const aura = this.disguiseGroup.getObjectByName('disguise_aura_ring');
+      if (aura) {
+        const aScale = 0.92 + Math.sin(tNow * 0.008) * 0.12;
+        aura.scale.set(aScale, 1, aScale);
+      }
+    }
     this.pulseRing.visible = pulseVisible;
     if (pulseVisible) {
       const s = 0.95 + Math.sin(performance.now() * 0.008) * 0.2;

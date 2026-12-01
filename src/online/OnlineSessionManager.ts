@@ -7,9 +7,12 @@ import {
   generateRoomCode,
   normalizeRoomCode,
   sanitizeNickname,
+  type MatchSeriesFormat,
   type OnlineMessage,
   type OnlineRoomConfig,
+  type QuickStampId,
   type RoleAssignment,
+  type StageSize,
 } from './OnlineTypes';
 import { TrysteroTransport, type P2PTransport } from './P2PTransport';
 
@@ -27,6 +30,8 @@ export interface OnlineSessionSnapshot {
   errorMessage: string;
   hostWins: number;
   guestWins: number;
+  hostStreak: number;
+  guestStreak: number;
 }
 
 export interface OnlineSessionCallbacks {
@@ -166,6 +171,61 @@ export function computeOniFrontTauntCamera(params: {
   };
 }
 
+export function getStageRadiusMeters(size: StageSize): number | null {
+  if (size === 'compact') return 300;
+  if (size === 'medium') return 500;
+  return null;
+}
+
+export function getSeriesWinTarget(format: MatchSeriesFormat): number | null {
+  if (format === 'bo3') return 2;
+  if (format === 'bo5') return 3;
+  return null;
+}
+
+export function computeMatchHighlights(stats: {
+  winner: 'oni' | 'survivor';
+  localRole: 'oni' | 'survivor';
+  reason: OnlineWinReason;
+  elapsedSec: number;
+  minHumanDist: number;
+  flashHits: number;
+  sightBreaks: number;
+  disguisedSec: number;
+  infectedCount: number;
+  nearMissCount: number;
+}): string[] {
+  const tags: string[] = [];
+  if (Number.isFinite(stats.minHumanDist) && stats.minHumanDist < 6) {
+    tags.push(`最短接近 ${stats.minHumanDist.toFixed(1)}m の奇跡`);
+  }
+  if (stats.disguisedSec >= 8) {
+    tags.push('名優・偽青鬼');
+  }
+  if (stats.flashHits >= 2) {
+    tags.push('閃光スナイパー');
+  }
+  if (stats.sightBreaks >= 3) {
+    tags.push('神回避マスター');
+  }
+  if (stats.winner === 'survivor' && stats.reason === 'escaped_station' && stats.elapsedSec <= 75) {
+    tags.push('電光石火の脱出');
+  }
+  if (stats.winner === 'oni' && stats.elapsedSec <= 65) {
+    tags.push('瞬殺ハンター');
+  }
+  if (stats.infectedCount >= 6) {
+    tags.push(`鬼の包囲網（${stats.infectedCount}体感染）`);
+  }
+  if (stats.nearMissCount >= 2 && tags.length < 3) {
+    tags.push(`息詰まるニアミス ${stats.nearMissCount}回`);
+  }
+  if (tags.length === 0) {
+    tags.push(stats.winner === stats.localRole ? '見事な勝利' : '惜敗の好勝負');
+  }
+  return tags.slice(0, 3);
+}
+
 export class OnlineSessionManager {
   private readonly transportFactory: () => P2PTransport;
   private readonly callbacks: OnlineSessionCallbacks;
@@ -182,6 +242,8 @@ export class OnlineSessionManager {
   private errorMessage = '';
   private hostWins = 0;
   private guestWins = 0;
+  private hostStreak = 0;
+  private guestStreak = 0;
 
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -205,6 +267,8 @@ export class OnlineSessionManager {
       errorMessage: this.errorMessage,
       hostWins: this.hostWins,
       guestWins: this.guestWins,
+      hostStreak: this.hostStreak,
+      guestStreak: this.guestStreak,
     };
   }
 
@@ -220,6 +284,8 @@ export class OnlineSessionManager {
     this.errorMessage = '';
     this.hostWins = 0;
     this.guestWins = 0;
+    this.hostStreak = 0;
+    this.guestStreak = 0;
     this.status = 'lobby';
 
     await this.setupTransport(this.roomCode);
@@ -246,6 +312,8 @@ export class OnlineSessionManager {
     this.errorMessage = '';
     this.hostWins = 0;
     this.guestWins = 0;
+    this.hostStreak = 0;
+    this.guestStreak = 0;
     this.status = 'connecting';
     this.emitSnapshot();
 
@@ -265,7 +333,12 @@ export class OnlineSessionManager {
 
   public updateConfig(patch: Partial<OnlineRoomConfig>): void {
     if (!this.isHost) return;
+    const prevSeries = this.config.seriesFormat;
     this.config = { ...this.config, ...patch };
+    if (patch.seriesFormat && patch.seriesFormat !== prevSeries) {
+      this.hostWins = 0;
+      this.guestWins = 0;
+    }
     if (this.peerConnected) {
       this.broadcastRoomState();
     }
@@ -281,16 +354,59 @@ export class OnlineSessionManager {
     this.transport?.send(msg);
   }
 
-  public recordMatchWinner(winnerIsHost: boolean): { hostWins: number; guestWins: number } {
-    if (this.isHost) {
-      if (winnerIsHost) this.hostWins += 1;
-      else this.guestWins += 1;
+  public sendStamp(stamp: QuickStampId): void {
+    if (!this.peerConnected) return;
+    this.transport?.send({ t: 'stamp', from: this.localName, stamp });
+  }
+
+  public resetSeriesIfCompleted(): void {
+    if (!this.isHost) return;
+    const target = getSeriesWinTarget(this.config.seriesFormat);
+    if (target !== null && (this.hostWins >= target || this.guestWins >= target)) {
+      this.hostWins = 0;
+      this.guestWins = 0;
       if (this.peerConnected) {
         this.broadcastRoomState();
       }
       this.emitSnapshot();
     }
-    return { hostWins: this.hostWins, guestWins: this.guestWins };
+  }
+
+  public recordMatchWinner(winnerIsHost: boolean): {
+    hostWins: number;
+    guestWins: number;
+    hostStreak: number;
+    guestStreak: number;
+    seriesWinner: 'host' | 'guest' | null;
+  } {
+    let seriesWinner: 'host' | 'guest' | null = null;
+    if (this.isHost) {
+      if (winnerIsHost) {
+        this.hostWins += 1;
+        this.hostStreak += 1;
+        this.guestStreak = 0;
+      } else {
+        this.guestWins += 1;
+        this.guestStreak += 1;
+        this.hostStreak = 0;
+      }
+      const winTarget = getSeriesWinTarget(this.config.seriesFormat);
+      if (winTarget !== null) {
+        if (this.hostWins >= winTarget) seriesWinner = 'host';
+        else if (this.guestWins >= winTarget) seriesWinner = 'guest';
+      }
+      if (this.peerConnected) {
+        this.broadcastRoomState();
+      }
+      this.emitSnapshot();
+    }
+    return {
+      hostWins: this.hostWins,
+      guestWins: this.guestWins,
+      hostStreak: this.hostStreak,
+      guestStreak: this.guestStreak,
+      seriesWinner,
+    };
   }
 
   public leaveRoom(): void {
@@ -303,6 +419,8 @@ export class OnlineSessionManager {
     this.errorMessage = '';
     this.hostWins = 0;
     this.guestWins = 0;
+    this.hostStreak = 0;
+    this.guestStreak = 0;
     this.emitSnapshot();
   }
 
@@ -386,9 +504,11 @@ export class OnlineSessionManager {
         this.connectTimer = null;
       }
       this.remoteName = sanitizeNickname(msg.hostName);
-      this.config = { ...msg.config };
+      this.config = { ...DEFAULT_ONLINE_CONFIG, ...msg.config };
       this.hostWins = msg.hostWins ?? 0;
       this.guestWins = msg.guestWins ?? 0;
+      this.hostStreak = msg.hostStreak ?? 0;
+      this.guestStreak = msg.guestStreak ?? 0;
       this.peerConnected = true;
       if (this.status === 'connecting') {
         this.status = 'lobby';
@@ -398,12 +518,14 @@ export class OnlineSessionManager {
     }
 
     if (msg.t === 'start_match' && !this.isHost) {
-      this.config = { ...msg.config };
+      this.config = { ...DEFAULT_ONLINE_CONFIG, ...msg.config };
       this.status = 'playing';
       this.emitSnapshot();
     } else if (msg.t === 'match_end' && !this.isHost) {
       this.hostWins = msg.hostWins ?? this.hostWins;
       this.guestWins = msg.guestWins ?? this.guestWins;
+      this.hostStreak = msg.hostStreak ?? this.hostStreak;
+      this.guestStreak = msg.guestStreak ?? this.guestStreak;
       this.status = 'result';
       this.emitSnapshot();
     } else if (msg.t === 'return_lobby' && !this.isHost) {
@@ -423,6 +545,8 @@ export class OnlineSessionManager {
       config: { ...this.config },
       hostWins: this.hostWins,
       guestWins: this.guestWins,
+      hostStreak: this.hostStreak,
+      guestStreak: this.guestStreak,
     });
   }
 

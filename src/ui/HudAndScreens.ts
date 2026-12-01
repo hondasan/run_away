@@ -1,14 +1,19 @@
 import type { OnlineSessionSnapshot } from '../online/OnlineSessionManager';
 import {
   ONLINE_AI_SURVIVOR_OPTIONS,
+  QUICK_STAMPS,
   SURVIVAL_TIME_OPTIONS,
   buildInviteUrl,
   formatSurvivalTimeLabel,
   loadNickname,
   normalizeRoomCode,
   saveNickname,
+  type MatchSeriesFormat,
   type OnlineRoomConfig,
+  type QuickStampId,
   type RoleAssignment,
+  type StageSize,
+  type WeatherPreset,
 } from '../online/OnlineTypes';
 import {
   ACHIEVEMENTS,
@@ -23,6 +28,7 @@ import {
   type LocationContext,
   type OnlineRule,
   type SpawnArea,
+  type TouchUiScale,
 } from '../types/map';
 import type { MapData } from '../world/MapData';
 
@@ -60,6 +66,16 @@ export interface OnlineHudState {
   survivorsRemaining: number;
 }
 
+export interface HudExtraState {
+  isExhausted?: boolean;
+  hasDisguiseMask?: boolean;
+  disguiseTimer?: number;
+  stageRadius?: number | null;
+  maskPositions?: { x: number; z: number }[];
+  finalPhase?: boolean;
+  activeWeatherEvent?: 'none' | 'blizzard' | 'blackout';
+}
+
 export interface UiHandlers {
   onStart: (mode: GameMode, difficulty: Difficulty, area: SpawnArea, count: number) => void;
   onResume: () => void;
@@ -74,12 +90,15 @@ export interface UiHandlers {
   onOnlineLeaveRoom?: () => void;
   onOnlineRematch?: (swapRoles: boolean) => void;
   onOnlineReturnLobby?: () => void;
+  onOnlineSendStamp?: (stamp: QuickStampId) => void;
+  onUiSound?: (kind: 'click' | 'confirm' | 'back') => void;
   onTouchMove: (x: number, y: number) => void;
   onTouchLook: (dx: number, dy: number) => void;
   onTouchSprintChange: (active: boolean) => void;
   onTouchSprintToggle: () => boolean;
   onTouchAutoSprintChange: (active: boolean) => void;
   onTouchQuickTurn: () => void;
+  onTouchDisguise?: () => void;
   onTouchCrouchToggle: () => boolean;
   onTouchFlashlightToggle: () => void;
   onTouchFlashStrobe: () => void;
@@ -179,6 +198,20 @@ export class HudAndScreens {
   private resultAchEl!: HTMLElement;
   private resultLegendEl!: HTMLElement;
   private resultCanvas!: HTMLCanvasElement;
+  private onlineSeriesBannerEl!: HTMLElement;
+  private onlineHighlightsEl!: HTMLElement;
+
+  private loadingBarFillEl!: HTMLElement;
+  private loadingPctEl!: HTMLElement;
+  private loadingTipEl!: HTMLElement;
+  private countdownOverlayEl!: HTMLElement;
+  private countdownRoleEl!: HTMLElement;
+  private countdownSubEl!: HTMLElement;
+  private countdownNumEl!: HTMLElement;
+  private disguiseFrameEl!: HTMLElement;
+  private disguisePillEl!: HTMLElement;
+  private stampToastEl!: HTMLElement;
+  private stampToastTimer: ReturnType<typeof setTimeout> | null = null;
 
   private touchControlsEl!: HTMLElement;
   private touchPauseBtn!: HTMLElement;
@@ -189,6 +222,7 @@ export class HudAndScreens {
   private touchCrouchBtn!: HTMLElement;
   private touchLightBtn!: HTMLElement;
   private touchFlashBtn!: HTMLElement;
+  private touchDisguiseBtn!: HTMLElement;
   private touchTeleportBtn!: HTMLElement;
   private touchOniBeamBtn!: HTMLElement;
   private touchOniOrderBtn!: HTMLElement;
@@ -206,7 +240,6 @@ export class HudAndScreens {
   private flashOverlayAlpha = 0;
   private touchModeEnabled = false;
   private isPlayingActive = false;
-  private touchToggleSprintActive = false;
 
   constructor(root: HTMLElement, handlers: UiHandlers) {
     this.root = root;
@@ -226,11 +259,24 @@ export class HudAndScreens {
       })
       .join('');
 
+    const stampButtonsHtml = QUICK_STAMPS.map(
+      (s) =>
+        `<button class="stamp-btn" data-stamp="${s.id}">${s.emoji} ${s.label}</button>`
+    ).join('');
+
     this.root.innerHTML = `
       <div id="loading-screen" class="screen-overlay">
         <div class="loading-box">
+          <div class="loading-badge">SUMIKAWA ESCAPE</div>
           <div style="font-size: 20px; font-weight: 700; margin-bottom: 10px;">札幌市南区・澄川 地形データ読込中...</div>
-          <div id="loading-text">国土地理院標高・道路網・建物を構築しています</div>
+          <div class="loading-bar-wrap">
+            <div id="loading-bar-fill" class="loading-bar-fill" style="width: 6%;"></div>
+          </div>
+          <div class="loading-meta-row">
+            <div id="loading-text">国土地理院標高・道路網・建物を構築しています</div>
+            <div id="loading-pct" class="loading-pct">6%</div>
+          </div>
+          <div id="loading-tip" class="loading-tip">TIPS: しゃがみ移動中は雪の上に足跡が残らない。気配パルス対策に有効。</div>
         </div>
       </div>
 
@@ -289,11 +335,11 @@ export class HudAndScreens {
 
             <div id="controls-box-escape" class="controls-box">
               <div class="ctrl-item"><kbd>WASD</kbd> 移動 / マウスで視点</div>
-              <div class="ctrl-item"><kbd>Shift</kbd> ダッシュ（設定で切替式可） / <kbd>Ctrl</kbd> しゃがみ</div>
+              <div class="ctrl-item"><kbd>Shift</kbd> ダッシュ / <kbd>Ctrl</kbd> しゃがみ</div>
               <div class="ctrl-item"><kbd>F</kbd> 懐中電灯 / <kbd>E</kbd> 隠れる / <kbd>X</kbd>・中クリック 180°反転</div>
-              <div class="ctrl-item"><kbd>Q</kbd> 閃光目くらまし（25秒CT）</div>
+              <div class="ctrl-item"><kbd>Q</kbd> 閃光目くらまし（25秒CT） / <kbd>1</kbd> 鬼変装マスク</div>
               <div class="ctrl-item"><kbd>V</kbd> FPS/TPS / <kbd>M</kbd> 地図切替</div>
-              <div class="ctrl-item"><kbd>iPad</kbd> 左半分自由スティック（端で自動ダッシュ）・右視点</div>
+              <div class="ctrl-item"><kbd>iPad</kbd> 左スティック(歩き専用)・右ボタン長押しダッシュ</div>
             </div>
 
             <div id="controls-box-oni" class="controls-box hidden">
@@ -414,7 +460,39 @@ export class HudAndScreens {
                 <button class="count-btn" data-online-role="random">ランダム</button>
               </div>
             </div>
+
+            <div class="chaser-count-row">
+              <span class="chaser-count-label">ステージ広さ</span>
+              <div class="chaser-count-btns">
+                <button class="count-btn" data-online-stage="compact">狭い（300m）</button>
+                <button class="count-btn" data-online-stage="medium">標準（500m）</button>
+                <button class="count-btn" data-online-stage="full">広い（澄川全域）</button>
+              </div>
+            </div>
+
+            <div class="chaser-count-row">
+              <span class="chaser-count-label">天候・ハプニング</span>
+              <div class="chaser-count-btns">
+                <button class="count-btn" data-online-weather="normal">通常（雪夜）</button>
+                <button class="count-btn" data-online-weather="blizzard">猛吹雪</button>
+                <button class="count-btn" data-online-weather="blackout">停電ナイト</button>
+                <button class="count-btn" data-online-weather="random">ランダム事件</button>
+              </div>
+            </div>
+
+            <div class="chaser-count-row">
+              <span class="chaser-count-label">連戦形式 ＆ 鬼変装マスク（40秒AI騙し）</span>
+              <div class="chaser-count-btns">
+                <button class="count-btn" data-online-series="free">フリー</button>
+                <button class="count-btn" data-online-series="bo3">3本先取</button>
+                <button class="count-btn" data-online-series="bo5">5本先取</button>
+                <button class="count-btn" data-online-mask="on">マスクON</button>
+                <button class="count-btn" data-online-mask="off">マスクOFF</button>
+              </div>
+            </div>
           </div>
+
+          <div id="lobby-stamp-bar" class="stamp-bar">${stampButtonsHtml}</div>
 
           <div class="lobby-footer">
             <button id="lobby-leave-btn" class="secondary-btn">退出してタイトルへ</button>
@@ -429,8 +507,17 @@ export class HudAndScreens {
         <div id="danger-vignette" class="danger-vignette"></div>
         <div id="flash-overlay" class="flash-overlay"></div>
         <div id="hide-frame" class="hide-frame hidden"></div>
+        <div id="disguise-frame" class="disguise-frame hidden">
+          <div id="disguise-pill" class="disguise-pill">鬼変装マスク装着中 40s（AI鬼無効・人間にはバレバレ）</div>
+        </div>
         <div class="crosshair"></div>
         <div id="chase-status" class="chase-status hidden"></div>
+
+        <div id="countdown-overlay" class="countdown-overlay hidden">
+          <div id="countdown-role" class="countdown-role">あなたは 逃走者</div>
+          <div id="countdown-sub" class="countdown-sub">澄川駅を目指せ！</div>
+          <div id="countdown-num" class="countdown-num">3</div>
+        </div>
 
         <!-- 左上：常時現在地パネル -->
         <div class="location-panel">
@@ -466,13 +553,14 @@ export class HudAndScreens {
             <div id="joystick-knob" class="joystick-knob"></div>
           </div>
           <div class="touch-actions">
-            <button id="touch-sprint-btn" class="touch-btn">ダッシュOFF</button>
+            <button id="touch-sprint-btn" class="touch-btn sprint-btn">ダッシュ</button>
             <button id="touch-crouch-btn" class="touch-btn">しゃがみ</button>
             <button id="touch-light-btn" class="touch-btn active">ライト</button>
             <button id="touch-quickturn-btn" class="touch-btn">180°反転</button>
-            <button id="touch-flash-btn" class="touch-btn flash-btn">閃光Q</button>
-            <button id="touch-teleport-btn" class="touch-btn oni-warp-btn hidden">空間跳躍T</button>
-            <button id="touch-oni-beam-btn" class="touch-btn oni-beam-btn hidden">ビームF</button>
+            <button id="touch-disguise-btn" class="touch-btn disguise-btn hidden">変装 [1]</button>
+            <button id="touch-flash-btn" class="touch-btn flash-btn cd-btn">閃光Q</button>
+            <button id="touch-teleport-btn" class="touch-btn oni-warp-btn cd-btn hidden">空間跳躍T</button>
+            <button id="touch-oni-beam-btn" class="touch-btn oni-beam-btn cd-btn hidden">ビームF</button>
             <button id="touch-oni-order-btn" class="touch-btn hidden">指示G</button>
             <button id="touch-view-btn" class="touch-btn">視点FPS</button>
             <button id="touch-hide-btn" class="touch-btn hide-btn">隠れる</button>
@@ -543,6 +631,14 @@ export class HudAndScreens {
               <button id="set-sprint-toggle" class="count-btn ${this.settings.sprintMode === 'toggle' ? 'active' : ''}">1回押し切替</button>
             </div>
           </div>
+          <div class="setting-row">
+            <span>タッチUIサイズ（iPad / スマホ）</span>
+            <div class="qual-btns">
+              <button id="set-touch-small" class="count-btn ${this.settings.touchUiScale === 'small' ? 'active' : ''}">小</button>
+              <button id="set-touch-normal" class="count-btn ${this.settings.touchUiScale === 'normal' ? 'active' : ''}">標準</button>
+              <button id="set-touch-large" class="count-btn ${this.settings.touchUiScale === 'large' ? 'active' : ''}">大</button>
+            </div>
+          </div>
           <button id="close-settings-btn" class="primary-btn" style="margin-top: 16px;">閉じる</button>
         </div>
       </div>
@@ -550,6 +646,7 @@ export class HudAndScreens {
       <div id="result-screen" class="screen-overlay hidden">
         <div class="result-card">
           <div>
+            <div id="online-series-banner" class="online-series-banner hidden"></div>
             <div class="result-head-row">
               <div>
                 <div id="result-title" class="result-title"></div>
@@ -557,6 +654,7 @@ export class HudAndScreens {
               </div>
               <div id="result-rank" class="result-rank-badge">A</div>
             </div>
+            <div id="online-highlights-strip" class="highlights-strip hidden"></div>
             <div id="result-stats" class="result-stats"></div>
             <div id="result-achievements" class="achievements-strip" style="margin-top: 12px;"></div>
             <div id="solo-result-actions" class="result-actions">
@@ -564,6 +662,7 @@ export class HudAndScreens {
               <button id="title-btn" class="secondary-btn">タイトルへ</button>
             </div>
             <div id="online-result-actions" class="online-result-actions hidden">
+              <div id="result-stamp-bar" class="stamp-bar" style="margin-bottom: 10px;">${stampButtonsHtml}</div>
               <div class="result-actions">
                 <button id="online-rematch-swap-btn" class="primary-btn" style="margin-top: 0; flex: 1;">攻守交代して再戦</button>
                 <button id="online-rematch-same-btn" class="secondary-btn">同じ役職で再戦</button>
@@ -587,6 +686,8 @@ export class HudAndScreens {
           </div>
         </div>
       </div>
+
+      <div id="stamp-toast" class="stamp-toast hidden"></div>
 
       <div id="online-disconnect-modal" class="screen-overlay hidden" style="z-index: 45;">
         <div class="settings-card" style="text-align: center;">
@@ -639,8 +740,18 @@ export class HudAndScreens {
 
     this.vignetteEl = this.root.querySelector('#danger-vignette')!;
     this.hideFrameEl = this.root.querySelector('#hide-frame')!;
+    this.disguiseFrameEl = this.root.querySelector('#disguise-frame')!;
+    this.disguisePillEl = this.root.querySelector('#disguise-pill')!;
     this.flashOverlayEl = this.root.querySelector('#flash-overlay')!;
     this.chaseStatusEl = this.root.querySelector('#chase-status')!;
+    this.countdownOverlayEl = this.root.querySelector('#countdown-overlay')!;
+    this.countdownRoleEl = this.root.querySelector('#countdown-role')!;
+    this.countdownSubEl = this.root.querySelector('#countdown-sub')!;
+    this.countdownNumEl = this.root.querySelector('#countdown-num')!;
+    this.loadingBarFillEl = this.root.querySelector('#loading-bar-fill')!;
+    this.loadingPctEl = this.root.querySelector('#loading-pct')!;
+    this.loadingTipEl = this.root.querySelector('#loading-tip')!;
+    this.stampToastEl = this.root.querySelector('#stamp-toast')!;
     this.cinematicIntroEl = this.root.querySelector('#cinematic-intro')!;
     this.introTimeEl = this.root.querySelector('#intro-time')!;
     this.introLineEl = this.root.querySelector('#intro-line')!;
@@ -669,6 +780,8 @@ export class HudAndScreens {
     this.resultAchEl = this.root.querySelector('#result-achievements')!;
     this.resultLegendEl = this.root.querySelector('#result-legend')!;
     this.resultCanvas = this.root.querySelector('#result-map-canvas')!;
+    this.onlineSeriesBannerEl = this.root.querySelector('#online-series-banner')!;
+    this.onlineHighlightsEl = this.root.querySelector('#online-highlights-strip')!;
 
     this.touchControlsEl = this.root.querySelector('#touch-controls')!;
     this.touchPauseBtn = this.root.querySelector('#touch-pause-btn')!;
@@ -679,12 +792,14 @@ export class HudAndScreens {
     this.touchCrouchBtn = this.root.querySelector('#touch-crouch-btn')!;
     this.touchLightBtn = this.root.querySelector('#touch-light-btn')!;
     this.touchFlashBtn = this.root.querySelector('#touch-flash-btn')!;
+    this.touchDisguiseBtn = this.root.querySelector('#touch-disguise-btn')!;
     this.touchTeleportBtn = this.root.querySelector('#touch-teleport-btn')!;
     this.touchOniBeamBtn = this.root.querySelector('#touch-oni-beam-btn')!;
     this.touchOniOrderBtn = this.root.querySelector('#touch-oni-order-btn')!;
     this.touchViewBtn = this.root.querySelector('#touch-view-btn')!;
     this.touchHideBtn = this.root.querySelector('#touch-hide-btn')!;
     this.touchQuickTurnBtn = this.root.querySelector('#touch-quickturn-btn')!;
+    this.applyTouchUiScale(this.settings.touchUiScale);
 
     this.minimapWrapEl.addEventListener('click', () => this.cycleMapMode());
     this.fullmapWrapEl.addEventListener('click', () => this.cycleMapMode());
@@ -793,22 +908,78 @@ export class HudAndScreens {
       btn.addEventListener('click', () => {
         if (!this.latestLobbySnap?.isHost) return;
         const roleAssignment = (btn as HTMLElement).dataset.onlineRole as RoleAssignment;
+        handlers.onUiSound?.('click');
         handlers.onOnlineConfigChange?.({ roleAssignment });
+      });
+    });
+    this.root.querySelectorAll('[data-online-stage]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.latestLobbySnap?.isHost) return;
+        const stageSize = (btn as HTMLElement).dataset.onlineStage as StageSize;
+        handlers.onUiSound?.('click');
+        handlers.onOnlineConfigChange?.({ stageSize });
+      });
+    });
+    this.root.querySelectorAll('[data-online-weather]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.latestLobbySnap?.isHost) return;
+        const weather = (btn as HTMLElement).dataset.onlineWeather as WeatherPreset;
+        handlers.onUiSound?.('click');
+        handlers.onOnlineConfigChange?.({ weather });
+      });
+    });
+    this.root.querySelectorAll('[data-online-series]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.latestLobbySnap?.isHost) return;
+        const seriesFormat = (btn as HTMLElement).dataset.onlineSeries as MatchSeriesFormat;
+        handlers.onUiSound?.('click');
+        handlers.onOnlineConfigChange?.({ seriesFormat });
+      });
+    });
+    this.root.querySelectorAll('[data-online-mask]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!this.latestLobbySnap?.isHost) return;
+        const disguiseMaskEnabled = (btn as HTMLElement).dataset.onlineMask === 'on';
+        handlers.onUiSound?.('click');
+        handlers.onOnlineConfigChange?.({ disguiseMaskEnabled });
+      });
+    });
+    this.root.querySelectorAll('.stamp-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const stamp = (btn as HTMLElement).dataset.stamp as QuickStampId;
+        handlers.onUiSound?.('click');
+        this.showStampPopup('あなた', stamp);
+        handlers.onOnlineSendStamp?.(stamp);
       });
     });
 
     this.root.querySelector('#lobby-leave-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('back');
       handlers.onOnlineLeaveRoom?.();
     });
     this.lobbyStartBtn.addEventListener('click', () => {
+      handlers.onUiSound?.('confirm');
       handlers.onOnlineStartMatch?.();
     });
 
-    this.onlineRematchSwapBtn.addEventListener('click', () => handlers.onOnlineRematch?.(true));
-    this.onlineRematchSameBtn.addEventListener('click', () => handlers.onOnlineRematch?.(false));
-    this.onlineBackLobbyBtn.addEventListener('click', () => handlers.onOnlineReturnLobby?.());
-    this.onlineGuestLeaveBtn.addEventListener('click', () => handlers.onOnlineLeaveRoom?.());
+    this.onlineRematchSwapBtn.addEventListener('click', () => {
+      handlers.onUiSound?.('confirm');
+      handlers.onOnlineRematch?.(true);
+    });
+    this.onlineRematchSameBtn.addEventListener('click', () => {
+      handlers.onUiSound?.('confirm');
+      handlers.onOnlineRematch?.(false);
+    });
+    this.onlineBackLobbyBtn.addEventListener('click', () => {
+      handlers.onUiSound?.('back');
+      handlers.onOnlineReturnLobby?.();
+    });
+    this.onlineGuestLeaveBtn.addEventListener('click', () => {
+      handlers.onUiSound?.('back');
+      handlers.onOnlineLeaveRoom?.();
+    });
     this.root.querySelector('#online-disconnect-ok-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('back');
       this.onlineDisconnectModal.classList.add('hidden');
     });
 
@@ -912,37 +1083,74 @@ export class HudAndScreens {
     const sprintHoldBtn = this.root.querySelector('#set-sprint-hold')!;
     const sprintToggleBtn = this.root.querySelector('#set-sprint-toggle')!;
     sprintHoldBtn.addEventListener('click', () => {
+      handlers.onUiSound?.('click');
       this.settings.sprintMode = 'hold';
       sprintHoldBtn.classList.add('active');
       sprintToggleBtn.classList.remove('active');
       emitSettings();
     });
     sprintToggleBtn.addEventListener('click', () => {
+      handlers.onUiSound?.('click');
       this.settings.sprintMode = 'toggle';
       sprintToggleBtn.classList.add('active');
       sprintHoldBtn.classList.remove('active');
       emitSettings();
     });
 
+    const touchSmallBtn = this.root.querySelector('#set-touch-small')!;
+    const touchNormalBtn = this.root.querySelector('#set-touch-normal')!;
+    const touchLargeBtn = this.root.querySelector('#set-touch-large')!;
+    const setTouchScale = (scale: TouchUiScale) => {
+      handlers.onUiSound?.('click');
+      this.settings.touchUiScale = scale;
+      touchSmallBtn.classList.toggle('active', scale === 'small');
+      touchNormalBtn.classList.toggle('active', scale === 'normal');
+      touchLargeBtn.classList.toggle('active', scale === 'large');
+      this.applyTouchUiScale(scale);
+      emitSettings();
+    };
+    touchSmallBtn.addEventListener('click', () => setTouchScale('small'));
+    touchNormalBtn.addEventListener('click', () => setTouchScale('normal'));
+    touchLargeBtn.addEventListener('click', () => setTouchScale('large'));
+
     this.root.querySelector('#open-settings-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('click');
       this.settingsModalEl.classList.remove('hidden');
     });
     this.root.querySelector('#pause-settings-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('click');
       this.settingsModalEl.classList.remove('hidden');
     });
     this.root.querySelector('#close-settings-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('back');
       this.settingsModalEl.classList.add('hidden');
     });
 
     this.root.querySelector('#start-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('confirm');
       const count = this.selectedMode === 'oni' ? this.selectedSurvivorCount : this.selectedChaserCount;
       handlers.onStart(this.selectedMode, this.selectedDifficulty, this.selectedArea, count);
     });
-    this.root.querySelector('#resume-btn')!.addEventListener('click', () => handlers.onResume());
-    this.root.querySelector('#pause-retry-btn')!.addEventListener('click', () => handlers.onRetry());
-    this.root.querySelector('#pause-title-btn')!.addEventListener('click', () => handlers.onBackToTitle());
-    this.root.querySelector('#retry-btn')!.addEventListener('click', () => handlers.onRetry());
-    this.root.querySelector('#title-btn')!.addEventListener('click', () => handlers.onBackToTitle());
+    this.root.querySelector('#resume-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('confirm');
+      handlers.onResume();
+    });
+    this.root.querySelector('#pause-retry-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('confirm');
+      handlers.onRetry();
+    });
+    this.root.querySelector('#pause-title-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('back');
+      handlers.onBackToTitle();
+    });
+    this.root.querySelector('#retry-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('confirm');
+      handlers.onRetry();
+    });
+    this.root.querySelector('#title-btn')!.addEventListener('click', () => {
+      handlers.onUiSound?.('back');
+      handlers.onBackToTitle();
+    });
 
     this.refreshBestSummary();
   }
@@ -996,14 +1204,69 @@ export class HudAndScreens {
     this.fullmapWrapEl.classList.toggle('hidden', this.mapViewMode !== 'full');
   }
 
+  private static readonly LOADING_TIPS = [
+    'TIPS: しゃがみ移動中は雪の上に足跡が残らない。気配パルス対策に有効。',
+    'TIPS: 物陰 [E] は気配パルスに反応しない完全隠密スポットだ。',
+    'TIPS: オンラインの鬼変装マスクは40秒間、仲間AI鬼を完全に騙せる。',
+    'TIPS: [X] キーやマウス中クリック、右下の180°反転ボタンで即座に背後を確認！',
+    'TIPS: 閃光 [Q] を正面視線が通った瞬間に当てるとスタミナ+45＆一時加速！',
+  ];
+
   public setLoadingStatus(text: string): void {
     this.loadingText.textContent = text;
+  }
+
+  public setLoadingProgress(percent: number, text: string): void {
+    const pct = Math.max(0, Math.min(100, Math.round(percent)));
+    this.loadingText.textContent = text;
+    this.loadingBarFillEl.style.width = `${pct}%`;
+    this.loadingPctEl.textContent = `${pct}%`;
+    const tipIdx = Math.min(
+      HudAndScreens.LOADING_TIPS.length - 1,
+      Math.floor((pct / 100) * HudAndScreens.LOADING_TIPS.length)
+    );
+    this.loadingTipEl.textContent = HudAndScreens.LOADING_TIPS[tipIdx];
+  }
+
+  public showCountdown(visible: boolean, secondsLeft = 3, roleTitle = '', roleSub = ''): void {
+    this.countdownOverlayEl.classList.toggle('hidden', !visible);
+    if (!visible) return;
+    this.countdownRoleEl.textContent = roleTitle;
+    this.countdownSubEl.textContent = roleSub;
+    const n = Math.max(0, Math.ceil(secondsLeft));
+    this.countdownNumEl.textContent = n >= 1 ? String(n) : 'START!';
+    this.countdownNumEl.classList.toggle('go', n < 1);
+  }
+
+  public showStampPopup(senderName: string, stamp: QuickStampId): void {
+    const def = QUICK_STAMPS.find((s) => s.id === stamp);
+    if (!def) return;
+    this.stampToastEl.textContent = `${def.emoji} ${senderName}:「${def.label}」`;
+    this.stampToastEl.classList.remove('hidden');
+    if (this.stampToastTimer) clearTimeout(this.stampToastTimer);
+    this.stampToastTimer = setTimeout(() => {
+      this.stampToastEl.classList.add('hidden');
+    }, 2600);
+  }
+
+  public applyTouchUiScale(scale: TouchUiScale): void {
+    document.body.classList.remove('touch-scale-small', 'touch-scale-large');
+    if (scale === 'small') document.body.classList.add('touch-scale-small');
+    else if (scale === 'large') document.body.classList.add('touch-scale-large');
+  }
+
+  private renderPingBars(pingMs: number | null): string {
+    if (pingMs === null) return '';
+    const cls = pingMs < 80 ? 'good' : pingMs < 160 ? 'mid' : 'low';
+    return `<span class="ping-antenna ${cls}" title="Ping ${pingMs}ms"><i></i><i></i><i></i><span>${pingMs}ms</span></span>`;
   }
 
   private activeIsOni = false;
 
   public showTitle(): void {
     this.isPlayingActive = false;
+    this.countdownOverlayEl.classList.add('hidden');
+    this.disguiseFrameEl.classList.add('hidden');
     this.loadingScreen.classList.add('hidden');
     this.onlineLobbyScreen.classList.add('hidden');
     this.pauseScreen.classList.add('hidden');
@@ -1044,8 +1307,7 @@ export class HudAndScreens {
       this.lobbyErrorBoxEl.textContent = snap.errorMessage;
       this.lobbyErrorBoxEl.classList.remove('hidden');
     } else if (snap.peerConnected) {
-      const pingTxt = snap.pingMs !== null ? ` (${snap.pingMs}ms)` : '';
-      this.lobbyConnBadgeEl.textContent = `接続完了${pingTxt}`;
+      this.lobbyConnBadgeEl.innerHTML = `接続完了 ${this.renderPingBars(snap.pingMs)}`;
       this.lobbyConnBadgeEl.className = 'lobby-conn-badge connected';
       this.lobbyErrorBoxEl.classList.add('hidden');
     } else if (snap.status === 'connecting') {
@@ -1082,7 +1344,15 @@ export class HudAndScreens {
     this.lobbyHostRoleEl.textContent = roleHostLabel;
     this.lobbyGuestRoleEl.textContent = roleGuestLabel;
     if (snap.hostWins + snap.guestWins > 0) {
-      this.lobbyScoreBarEl.innerHTML = `ルーム戦績：${hostName} <strong>${snap.hostWins}勝</strong> － <strong>${snap.guestWins}勝</strong> ${guestName}`;
+      const seriesLabel =
+        snap.config.seriesFormat === 'bo3'
+          ? '【3本先取】'
+          : snap.config.seriesFormat === 'bo5'
+            ? '【5本先取】'
+            : '';
+      const hStreak = snap.hostStreak >= 2 ? ` 🔥${snap.hostStreak}連勝` : '';
+      const gStreak = snap.guestStreak >= 2 ? ` 🔥${snap.guestStreak}連勝` : '';
+      this.lobbyScoreBarEl.innerHTML = `${seriesLabel}ルーム戦績：${hostName}${hStreak} <strong>${snap.hostWins}勝</strong> － <strong>${snap.guestWins}勝</strong> ${guestName}${gStreak}`;
       this.lobbyScoreBarEl.classList.remove('hidden');
     } else {
       this.lobbyScoreBarEl.innerHTML = '';
@@ -1106,6 +1376,19 @@ export class HudAndScreens {
     });
     this.root.querySelectorAll('[data-online-role]').forEach((el) => {
       el.classList.toggle('active', (el as HTMLElement).dataset.onlineRole === snap.config.roleAssignment);
+    });
+    this.root.querySelectorAll('[data-online-stage]').forEach((el) => {
+      el.classList.toggle('active', (el as HTMLElement).dataset.onlineStage === (snap.config.stageSize ?? 'medium'));
+    });
+    this.root.querySelectorAll('[data-online-weather]').forEach((el) => {
+      el.classList.toggle('active', (el as HTMLElement).dataset.onlineWeather === (snap.config.weather ?? 'normal'));
+    });
+    this.root.querySelectorAll('[data-online-series]').forEach((el) => {
+      el.classList.toggle('active', (el as HTMLElement).dataset.onlineSeries === (snap.config.seriesFormat ?? 'free'));
+    });
+    this.root.querySelectorAll('[data-online-mask]').forEach((el) => {
+      const val = (el as HTMLElement).dataset.onlineMask === 'on';
+      el.classList.toggle('active', val === (snap.config.disguiseMaskEnabled ?? true));
     });
 
     this.lobbyStartBtn.classList.toggle('hidden', !snap.isHost);
@@ -1157,12 +1440,13 @@ export class HudAndScreens {
     this.touchHideBtn.classList.toggle('hidden', isOni);
     this.touchCrouchBtn.classList.toggle('hidden', isOni);
     this.touchLightBtn.classList.toggle('hidden', isOni);
+    this.touchDisguiseBtn.classList.add('hidden');
     this.touchTeleportBtn.classList.toggle('hidden', !isOni);
     this.touchOniBeamBtn.classList.toggle('hidden', !isOni);
     this.touchOniOrderBtn.classList.toggle('hidden', !isOni);
-    this.touchToggleSprintActive = false;
     this.touchSprintBtn.classList.remove('active');
-    this.touchSprintBtn.textContent = 'ダッシュOFF';
+    this.touchSprintBtn.textContent = 'ダッシュ';
+    this.disguiseFrameEl.classList.add('hidden');
 
     this.introTimeEl.textContent =
       mode === 'online' ? 'ONLINE P2P MATCH ― 札幌市南区 澄川' : '202X年1月 午前 02:14 ― 札幌市南区 澄川';
@@ -1239,6 +1523,7 @@ export class HudAndScreens {
     }
 
     let joystickTouchId: number | null = null;
+    let sprintTouchId: number | null = null;
     let lookTouchId: number | null = null;
     let lastLookX = 0;
     let lastLookY = 0;
@@ -1249,10 +1534,15 @@ export class HudAndScreens {
       this.joystickZoneEl.style.left = '';
       this.joystickZoneEl.style.top = '';
       this.joystickZoneEl.style.bottom = '';
-      this.joystickZoneEl.classList.remove('floating', 'auto-sprint');
+      this.joystickZoneEl.classList.remove('floating');
       this.joystickKnobEl.style.transform = 'translate(0px, 0px)';
       handlers.onTouchMove(0, 0);
-      handlers.onTouchAutoSprintChange(false);
+    };
+
+    const resetSprint = () => {
+      sprintTouchId = null;
+      this.touchSprintBtn.classList.remove('active');
+      handlers.onTouchSprintChange(false);
     };
 
     const placeJoystickAt = (clientX: number, clientY: number) => {
@@ -1280,10 +1570,7 @@ export class HudAndScreens {
       }
       const nx = dx / maxR;
       const ny = -dy / maxR;
-      const autoSprint = Math.hypot(nx, ny) >= 0.85;
       this.joystickKnobEl.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
-      this.joystickZoneEl.classList.toggle('auto-sprint', autoSprint);
-      handlers.onTouchAutoSprintChange(autoSprint);
       handlers.onTouchMove(nx, ny);
     };
 
@@ -1301,14 +1588,35 @@ export class HudAndScreens {
       { passive: false }
     );
 
-    // アクションボタン群（ダッシュは1タップ切替トグル）
+    // アクションボタン群（ダッシュは長押し中のみON、離したら即歩き）
     this.touchSprintBtn.addEventListener(
       'touchstart',
       (e) => {
         e.preventDefault();
-        this.touchToggleSprintActive = handlers.onTouchSprintToggle();
-        this.touchSprintBtn.classList.toggle('active', this.touchToggleSprintActive);
-        this.touchSprintBtn.textContent = this.touchToggleSprintActive ? 'ダッシュON' : 'ダッシュOFF';
+        if (e.changedTouches.length > 0) {
+          sprintTouchId = e.changedTouches[0].identifier;
+          this.touchSprintBtn.classList.add('active');
+          handlers.onTouchSprintChange(true);
+        }
+      },
+      { passive: false }
+    );
+    const handleSprintBtnEnd = (e: TouchEvent) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === sprintTouchId) {
+          resetSprint();
+          break;
+        }
+      }
+    };
+    this.touchSprintBtn.addEventListener('touchend', handleSprintBtnEnd, { passive: true });
+    this.touchSprintBtn.addEventListener('touchcancel', handleSprintBtnEnd, { passive: true });
+
+    this.touchDisguiseBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        handlers.onTouchDisguise?.();
       },
       { passive: false }
     );
@@ -1455,6 +1763,9 @@ export class HudAndScreens {
         if (id === joystickTouchId) {
           resetJoystick();
         }
+        if (id === sprintTouchId) {
+          resetSprint();
+        }
         if (id === lookTouchId) {
           lookTouchId = null;
         }
@@ -1494,7 +1805,8 @@ export class HudAndScreens {
     anyChaserSeeing = false,
     anyChaserStunned = false,
     oniState?: OniHudState,
-    onlineState?: OnlineHudState
+    onlineState?: OnlineHudState,
+    extra?: HudExtraState
   ): void {
     if (this.flashOverlayAlpha > 0) {
       this.flashOverlayAlpha = Math.max(0, this.flashOverlayAlpha - dt * 2.4);
@@ -1528,7 +1840,6 @@ export class HudAndScreens {
     // オンライン試合ステータスバー更新
     if (onlineState) {
       const roleLabel = onlineState.localRole === 'oni' ? 'あなた：鬼' : 'あなた：逃走者';
-      const pingTxt = onlineState.pingMs !== null ? `${onlineState.pingMs}ms` : '--ms';
       let timerHtml = '<span class="online-rule-tag">澄川駅脱出ルール</span>';
       if (onlineState.rule === 'survival') {
         const remCeil = Math.max(0, Math.ceil(onlineState.remainingSec));
@@ -1541,7 +1852,12 @@ export class HudAndScreens {
         onlineState.localRole === 'survivor'
           ? `<span class="online-alive-tag">残り生存 ${onlineState.survivorsRemaining}人</span>`
           : '';
-      const nextBar = `${timerHtml}${aliveHtml}<span>${roleLabel}</span><span>vs ${onlineState.opponentName} (${pingTxt})</span>`;
+      const finalHtml = extra?.finalPhase ? `<span class="online-final-tag">🔥 終盤</span>` : '';
+      const evtHtml =
+        extra?.activeWeatherEvent && extra.activeWeatherEvent !== 'none'
+          ? `<span class="online-evt-tag">${extra.activeWeatherEvent === 'blizzard' ? '❄ 猛吹雪' : '⚡ 停電'}</span>`
+          : '';
+      const nextBar = `${timerHtml}${finalHtml}${evtHtml}${aliveHtml}<span>${roleLabel}</span><span>vs ${onlineState.opponentName} ${this.renderPingBars(onlineState.pingMs)}</span>`;
       if (this.onlineMatchBarEl.innerHTML !== nextBar) {
         this.onlineMatchBarEl.innerHTML = nextBar;
       }
@@ -1611,18 +1927,27 @@ export class HudAndScreens {
 
     // 3. 右上ミニマップ／全体マップ更新（約15fpsへスロットル）
     const nowMs = performance.now();
+    const maskPosForMap = !oniState ? extra?.maskPositions : undefined;
     if (this.mapDataRef && this.baseMapCanvas && nowMs - this.lastMapDrawAt >= 66) {
       this.lastMapDrawAt = nowMs;
       if (this.mapViewMode === 'mini') {
-        this.drawMiniMap(playerX, playerZ, playerYaw, oniState);
+        this.drawMiniMap(playerX, playerZ, playerYaw, oniState, extra?.stageRadius, maskPosForMap);
         this.minimapCaptionEl.textContent = `${location.address} [M] 拡大`;
       } else if (this.mapViewMode === 'full') {
-        this.drawFullMap(playerX, playerZ, playerYaw, oniState);
+        this.drawFullMap(playerX, playerZ, playerYaw, oniState, extra?.stageRadius, maskPosForMap);
       }
     }
 
     this.staminaFillEl.style.width = `${Math.max(0, Math.min(100, stamina))}%`;
-    this.staminaWrapEl.style.opacity = stamina < 99 ? '1' : '0';
+    this.staminaWrapEl.classList.toggle('exhausted', Boolean(extra?.isExhausted));
+    this.staminaWrapEl.style.opacity = stamina < 99 || extra?.isExhausted ? '1' : '0';
+
+    const disguiseRem = !oniState ? (extra?.disguiseTimer ?? 0) : 0;
+    this.disguiseFrameEl.classList.toggle('hidden', disguiseRem <= 0);
+    this.disguisePillEl.classList.toggle('hidden', disguiseRem <= 0);
+    if (disguiseRem > 0) {
+      this.disguisePillEl.textContent = `🎭 鬼変装中 ${Math.ceil(disguiseRem)}s（AI鬼を欺ける！）`;
+    }
 
     this.hideFrameEl.classList.toggle('hidden', !hidingLabel);
     if (!oniState && hidingLabel) {
@@ -1676,14 +2001,26 @@ export class HudAndScreens {
         this.touchViewBtn.textContent = `視点${viewMode.toUpperCase()}`;
         this.touchCrouchBtn.classList.toggle('active', isCrouching);
         const pulseReady = oniState.pulseCooldown <= 0.2;
+        const pulseMax = onlineState ? 22 : 10;
+        this.touchFlashBtn.style.setProperty(
+          '--cd-pct',
+          `${Math.min(100, Math.max(0, (oniState.pulseCooldown / pulseMax) * 100)).toFixed(1)}%`
+        );
         this.touchFlashBtn.classList.toggle('ready', pulseReady);
         this.touchFlashBtn.classList.toggle('cooldown', !pulseReady);
         this.touchFlashBtn.textContent =
           oniState.pulseCooldown > 0.2 ? `気配 ${Math.ceil(oniState.pulseCooldown)}s` : '気配Q';
         const warpReady = oniState.teleportCooldown <= 0.2;
+        this.touchTeleportBtn.style.setProperty(
+          '--cd-pct',
+          `${Math.min(100, Math.max(0, (oniState.teleportCooldown / 35) * 100)).toFixed(1)}%`
+        );
         this.touchTeleportBtn.classList.toggle('cooldown', !warpReady);
         this.touchTeleportBtn.textContent =
           oniState.teleportCooldown > 0.2 ? `跳躍 ${Math.ceil(oniState.teleportCooldown)}s` : '空間跳躍T';
+        const beamMax = oniState.beamAwakened ? 12 : 14;
+        const beamPct = !oniState.beamUnlocked ? 0 : Math.min(100, Math.max(0, (oniState.beamCooldown / beamMax) * 100));
+        this.touchOniBeamBtn.style.setProperty('--cd-pct', `${beamPct.toFixed(1)}%`);
         this.touchOniBeamBtn.classList.toggle('ready', beamReady);
         this.touchOniBeamBtn.classList.toggle('cooldown', !beamReady);
         this.touchOniBeamBtn.textContent = !oniState.beamUnlocked
@@ -1709,6 +2046,11 @@ export class HudAndScreens {
       `<span class="hud-pill ${flashCooldown <= 0.2 ? 'ready' : ''}">[Q] 閃光: ${flashLabel}</span>`,
       `<span class="hud-pill">[M] 地図: ${mapLabel}</span>`,
     ];
+    if (disguiseRem > 0) {
+      pills.push(`<span class="hud-pill ready">🎭 変装中 ${Math.ceil(disguiseRem)}s</span>`);
+    } else if (extra?.hasDisguiseMask) {
+      pills.push(`<span class="hud-pill ready">[1] 鬼変装マスク準備OK</span>`);
+    }
     if (isCrouching) pills.push(`<span class="hud-pill">しゃがみ</span>`);
     if (adrenalineActive) pills.push(`<span class="hud-pill adrenaline">アドレナリン</span>`);
     if (onlineState && onlineState.snareTimer > 0.05) {
@@ -1726,12 +2068,29 @@ export class HudAndScreens {
       this.touchViewBtn.textContent = `視点${viewMode.toUpperCase()}`;
       this.touchCrouchBtn.classList.toggle('active', isCrouching);
       const flashReady = flashCooldown <= 0.2 && !hidingLabel;
+      this.touchFlashBtn.style.setProperty(
+        '--cd-pct',
+        `${Math.min(100, Math.max(0, (flashCooldown / 13) * 100)).toFixed(1)}%`
+      );
       this.touchFlashBtn.classList.toggle('ready', flashReady);
       this.touchFlashBtn.classList.toggle('cooldown', !flashReady);
       this.touchFlashBtn.textContent = flashCooldown > 0.2 ? `閃光 ${Math.ceil(flashCooldown)}s` : '閃光Q';
       const canHide = Boolean(hidingLabel || nearbyHideLabel);
       this.touchHideBtn.classList.toggle('available', canHide);
       this.touchHideBtn.textContent = hidingLabel ? '外へ出る' : nearbyHideLabel ? '隠れる' : '隠れる';
+
+      if (disguiseRem > 0) {
+        this.touchDisguiseBtn.classList.remove('hidden', 'available');
+        this.touchDisguiseBtn.classList.add('active');
+        this.touchDisguiseBtn.textContent = `変装 ${Math.ceil(disguiseRem)}s`;
+      } else if (extra?.hasDisguiseMask) {
+        this.touchDisguiseBtn.classList.remove('hidden', 'active');
+        this.touchDisguiseBtn.classList.add('available');
+        this.touchDisguiseBtn.textContent = '変装 [1]';
+      } else {
+        this.touchDisguiseBtn.classList.add('hidden');
+        this.touchDisguiseBtn.classList.remove('active', 'available');
+      }
     }
 
     if (onlineState && onlineState.snareTimer > 0.05) {
@@ -1972,7 +2331,14 @@ export class HudAndScreens {
     this.baseMapCanvas = c;
   }
 
-  private drawMiniMap(playerX: number, playerZ: number, playerYaw: number, oniState?: OniHudState): void {
+  private drawMiniMap(
+    playerX: number,
+    playerZ: number,
+    playerYaw: number,
+    oniState?: OniHudState,
+    stageRadius?: number | null,
+    maskPositions?: { x: number; z: number }[]
+  ): void {
     if (!this.baseMapCanvas || !this.mapDataRef) return;
     const ctx = this.minimapCanvas.getContext('2d')!;
     const W = this.minimapCanvas.width;
@@ -1998,10 +2364,14 @@ export class HudAndScreens {
       H
     );
 
+    const worldToMini = (wx: number, wz: number): [number, number] => [
+      W * 0.5 + ((wx - playerX) * baseScale * W) / (cropHalf * 2),
+      H * 0.5 + ((wz - playerZ) * baseScale * H) / (cropHalf * 2),
+    ];
+
     // 澄川駅方向ガイド点線
     const goal = this.mapDataRef.getGoalPosition();
-    const gx = W * 0.5 + ((goal.x - playerX) * baseScale * W) / (cropHalf * 2);
-    const gy = H * 0.5 + ((goal.z - playerZ) * baseScale * H) / (cropHalf * 2);
+    const [gx, gy] = worldToMini(goal.x, goal.z);
     ctx.save();
     ctx.strokeStyle = 'rgba(52, 211, 153, 0.55)';
     ctx.setLineDash([4, 4]);
@@ -2010,13 +2380,38 @@ export class HudAndScreens {
     ctx.moveTo(W * 0.5, H * 0.5);
     ctx.lineTo(gx, gy);
     ctx.stroke();
+
+    if (stageRadius && stageRadius > 0) {
+      const rPx = (stageRadius * baseScale * W) / (cropHalf * 2);
+      ctx.strokeStyle = 'rgba(248, 113, 113, 0.78)';
+      ctx.setLineDash([6, 4]);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(gx, gy, rPx, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     ctx.restore();
 
+    if (maskPositions && maskPositions.length > 0) {
+      for (const mp of maskPositions) {
+        const [mx, my] = worldToMini(mp.x, mp.z);
+        ctx.save();
+        ctx.fillStyle = '#22d3ee';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(mx, my - 5.5);
+        ctx.lineTo(mx + 5.5, my);
+        ctx.lineTo(mx, my + 5.5);
+        ctx.lineTo(mx - 5.5, my);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
     if (oniState) {
-      const worldToMini = (wx: number, wz: number): [number, number] => [
-        W * 0.5 + ((wx - playerX) * baseScale * W) / (cropHalf * 2),
-        H * 0.5 + ((wz - playerZ) * baseScale * H) / (cropHalf * 2),
-      ];
       ctx.fillStyle = '#f87171';
       for (const a of oniState.allyPositions) {
         const [ax, ay] = worldToMini(a.x, a.z);
@@ -2044,19 +2439,61 @@ export class HudAndScreens {
     this.drawPlayerMarker(ctx, W * 0.5, H * 0.5, playerYaw);
   }
 
-  private drawFullMap(playerX: number, playerZ: number, playerYaw: number, oniState?: OniHudState): void {
+  private drawFullMap(
+    playerX: number,
+    playerZ: number,
+    playerYaw: number,
+    oniState?: OniHudState,
+    stageRadius?: number | null,
+    maskPositions?: { x: number; z: number }[]
+  ): void {
     if (!this.baseMapCanvas || !this.mapDataRef) return;
     const ctx = this.fullmapCanvas.getContext('2d')!;
     const W = this.fullmapCanvas.width;
     const H = this.fullmapCanvas.height;
     const { minX, maxX, minZ, maxZ } = this.mapDataRef.bounds;
+    const toFull = (wx: number, wz: number): [number, number] => [
+      ((wx - minX) / (maxX - minX)) * W,
+      ((wz - minZ) / (maxZ - minZ)) * H,
+    ];
 
     ctx.drawImage(this.baseMapCanvas, 0, 0, W, H);
+
+    if (stageRadius && stageRadius > 0) {
+      const goal = this.mapDataRef.getGoalPosition();
+      const [gx, gy] = toFull(goal.x, goal.z);
+      const rx = (stageRadius / (maxX - minX)) * W;
+      const ry = (stageRadius / (maxZ - minZ)) * H;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(248, 113, 113, 0.85)';
+      ctx.setLineDash([7, 5]);
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.ellipse(gx, gy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (maskPositions && maskPositions.length > 0) {
+      for (const mp of maskPositions) {
+        const [mx, my] = toFull(mp.x, mp.z);
+        ctx.save();
+        ctx.fillStyle = '#22d3ee';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(mx, my - 6);
+        ctx.lineTo(mx + 6, my);
+        ctx.lineTo(mx, my + 6);
+        ctx.lineTo(mx - 6, my);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
     if (oniState) {
-      const toFull = (wx: number, wz: number): [number, number] => [
-        ((wx - minX) / (maxX - minX)) * W,
-        ((wz - minZ) / (maxZ - minZ)) * H,
-      ];
       ctx.fillStyle = '#f87171';
       for (const a of oniState.allyPositions) {
         const [ax, ay] = toFull(a.x, a.z);
@@ -2074,8 +2511,7 @@ export class HudAndScreens {
         }
       }
     }
-    const px = ((playerX - minX) / (maxX - minX)) * W;
-    const py = ((playerZ - minZ) / (maxZ - minZ)) * H;
+    const [px, py] = toFull(playerX, playerZ);
     this.drawPlayerMarker(ctx, px, py, playerYaw);
   }
 
@@ -2145,13 +2581,37 @@ export class HudAndScreens {
       const guestWins = on.guestWins ?? 0;
       const localWins = on.isHost ? hostWins : guestWins;
       const opponentWins = on.isHost ? guestWins : hostWins;
+      const localStreak = on.isHost ? (on.hostStreak ?? 0) : (on.guestStreak ?? 0);
+      const opponentStreak = on.isHost ? (on.guestStreak ?? 0) : (on.hostStreak ?? 0);
       const nearMissCount = on.nearMissCount ?? 0;
+      const minDistTxt =
+        on.minHumanDist !== undefined && Number.isFinite(on.minHumanDist) ? `${on.minHumanDist.toFixed(1)}m` : '--';
+
+      if (on.seriesWinner) {
+        const champName = (on.seriesWinner === 'host') === on.isHost ? on.localName : on.opponentName;
+        const fmtLabel = on.seriesFormat === 'bo3' ? '2本先取' : '3本先取';
+        this.onlineSeriesBannerEl.textContent = `🏆 シリーズ制覇：${champName}！（${fmtLabel}）`;
+        this.onlineSeriesBannerEl.classList.remove('hidden');
+      } else {
+        this.onlineSeriesBannerEl.classList.add('hidden');
+      }
+
+      if (on.highlights && on.highlights.length > 0) {
+        this.onlineHighlightsEl.innerHTML = on.highlights
+          .map((h) => `<span class="highlight-badge">${h}</span>`)
+          .join('');
+        this.onlineHighlightsEl.classList.remove('hidden');
+      } else {
+        this.onlineHighlightsEl.innerHTML = '';
+        this.onlineHighlightsEl.classList.add('hidden');
+      }
+
       this.resultStatsEl.innerHTML = `
         <div>ルール：<strong>${ruleText}</strong> ／ 試合時間：<strong>${mins}:${secs}</strong></div>
         <div>あなた：<strong>${on.localName}（${myRoleJa}）</strong> ／ 相手：<strong>${on.opponentName}（${opRoleJa}）</strong></div>
-        <div>ルーム戦績：<strong>${on.localName} ${localWins}勝 － ${opponentWins}勝 ${on.opponentName}</strong> ／ ニアミス：<strong>${nearMissCount}回</strong></div>
-        <div>AI感染数：<strong>${result.infectedCount ?? 0}人</strong> ／ AI駅脱出：<strong>${result.escapedCount ?? 0}人</strong> ／ 移動距離：<strong>${Math.round(result.distanceMeters)}m</strong></div>
-        <div>スタート地点：<strong>札幌市${result.startAddress}</strong></div>
+        <div>ルーム戦績：<strong>${on.localName} ${localWins}勝 － ${opponentWins}勝 ${on.opponentName}</strong>（連勝: ${localStreak} / ${opponentStreak}）</div>
+        <div>最短接近：<strong>${minDistTxt}</strong> ／ ニアミス：<strong>${nearMissCount}回</strong> ／ 移動距離：<strong>${Math.round(result.distanceMeters)}m</strong></div>
+        <div>AI感染数：<strong>${result.infectedCount ?? 0}人</strong> ／ AI駅脱出：<strong>${result.escapedCount ?? 0}人</strong> ／ 開始：<strong>札幌市${result.startAddress}</strong></div>
       `;
       this.resultLegendEl.innerHTML = `
         <span style="color: #38bdf8;">■ あなた</span> ／
@@ -2173,6 +2633,9 @@ export class HudAndScreens {
       return;
     }
 
+    this.onlineSeriesBannerEl.classList.add('hidden');
+    this.onlineHighlightsEl.innerHTML = '';
+    this.onlineHighlightsEl.classList.add('hidden');
     this.soloResultActionsEl.classList.remove('hidden');
     this.onlineResultActionsEl.classList.add('hidden');
     const isVictory = result.outcome === 'escaped' || result.outcome === 'oni_win';

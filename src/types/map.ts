@@ -19,6 +19,12 @@ export interface OnlineResultSummary {
   nearMissCount: number;
   hostWins: number;
   guestWins: number;
+  minHumanDist?: number;
+  highlights?: string[];
+  hostStreak?: number;
+  guestStreak?: number;
+  seriesFormat?: 'free' | 'bo3' | 'bo5';
+  seriesWinner?: 'host' | 'guest' | null;
 }
 
 export type AchievementId =
@@ -247,6 +253,7 @@ export interface GameResult {
 }
 
 export type SprintMode = 'hold' | 'toggle';
+export type TouchUiScale = 'small' | 'normal' | 'large';
 
 export interface GameSettings {
   masterVolume: number;
@@ -254,6 +261,7 @@ export interface GameSettings {
   quality: GraphicsQuality;
   cameraShake: 'mild' | 'off';
   sprintMode: SprintMode;
+  touchUiScale: TouchUiScale;
 }
 
 function getDefaultQuality(): GraphicsQuality {
@@ -269,6 +277,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   quality: getDefaultQuality(),
   cameraShake: 'mild',
   sprintMode: 'hold',
+  touchUiScale: 'normal',
 };
 
 export interface BestRecord {
@@ -298,6 +307,8 @@ export function loadGameSettings(): GameSettings {
           : DEFAULT_GAME_SETTINGS.quality,
       cameraShake: parsed.cameraShake === 'off' ? 'off' : 'mild',
       sprintMode: parsed.sprintMode === 'toggle' ? 'toggle' : 'hold',
+      touchUiScale:
+        parsed.touchUiScale === 'small' || parsed.touchUiScale === 'large' ? parsed.touchUiScale : 'normal',
     };
   } catch {
     return { ...DEFAULT_GAME_SETTINGS };

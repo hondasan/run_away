@@ -37,6 +37,7 @@ export class CollisionSystem {
   private readonly maxClampX: number;
   private readonly minClampZ: number;
   private readonly maxClampZ: number;
+  private playAreaCircle: { cx: number; cz: number; radius: number } | null = null;
 
   constructor(mapData: MapData) {
     this.mapData = mapData;
@@ -56,6 +57,14 @@ export class CollisionSystem {
       }
       this.addBuilding(b);
     }
+  }
+
+  public setPlayAreaCircle(cx: number, cz: number, radius: number): void {
+    this.playAreaCircle = { cx, cz, radius: Math.max(20, radius) };
+  }
+
+  public clearPlayAreaCircle(): void {
+    this.playAreaCircle = null;
   }
 
   public addBoxCollider(box: BoxCollider): void {
@@ -232,6 +241,18 @@ export class CollisionSystem {
 
     x = Math.max(this.minClampX, Math.min(this.maxClampX, x));
     z = Math.max(this.minClampZ, Math.min(this.maxClampZ, z));
+    if (this.playAreaCircle) {
+      const dx = x - this.playAreaCircle.cx;
+      const dz = z - this.playAreaCircle.cz;
+      const maxR = Math.max(12, this.playAreaCircle.radius - radius);
+      const dSq = dx * dx + dz * dz;
+      if (dSq > maxR * maxR && dSq > 1e-8) {
+        const d = Math.sqrt(dSq);
+        x = this.playAreaCircle.cx + (dx / d) * maxR;
+        z = this.playAreaCircle.cz + (dz / d) * maxR;
+        hit = true;
+      }
+    }
     return { x, z, hit };
   }
 

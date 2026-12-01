@@ -332,7 +332,8 @@ export class RemoteEntityInterpolator {
       const st = this.remoteNetState;
       const hidden = st?.hd === 1;
       const crouching = st?.cr === 1 || hidden;
-      const flashlightOn = (st?.fl ?? 1) === 1 && !hidden;
+      const isDisguised = (st?.dg ?? 0) === 1;
+      const flashlightOn = (st?.fl ?? 1) === 1 && !hidden && !isDisguised;
       const isSnared = (st?.sn ?? 0) > 0;
       this.remoteSurvivorMesh.group.visible = !hidden;
       if (!hidden) {
@@ -347,7 +348,8 @@ export class RemoteEntityInterpolator {
           flashlightOn,
           isLocalOni && pulseActive && !hidden,
           isSnared,
-          Math.hypot(this.remoteInterp.x - localX, this.remoteInterp.z - localZ)
+          Math.hypot(this.remoteInterp.x - localX, this.remoteInterp.z - localZ),
+          isDisguised
         );
         if (!crouching) {
           this.remoteInterp.stepAccum += Math.hypot(this.remoteInterp.x - prevRx, this.remoteInterp.z - prevRz);

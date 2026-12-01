@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { DISGUISE_MASK_DURATION_SEC } from '../online/OnlineTypes';
 import type { CollisionSystem } from '../physics/CollisionSystem';
 import type { HidingSpotData, SprintMode } from '../types/map';
 import type { MapData } from '../world/MapData';
+import { createWornDisguiseGroup } from '../core/DisguiseMaskBuilder';
 
 export type ViewMode = 'fps' | 'tps';
 export type PlayerRole = 'survivor' | 'oni';
@@ -24,6 +26,7 @@ export interface PlayerCallbacks {
   onOniPulse?: () => void;
   onOniBeam?: () => void;
   onOniOrderCycle?: () => void;
+  onDisguiseActivate?: () => void;
   onEnterHide?: (spot: HidingSpotData) => void;
   onExitHide?: () => void;
   onViewModeChange?: (mode: ViewMode) => void;
@@ -50,6 +53,10 @@ export class PlayerController {
   public oniStunTimer = 0;
   public warpLockTimer = 0;
   public snareTimer = 0;
+  public hasDisguiseMask = false;
+  public disguiseTimer = 0;
+  public disguisedTotalSec = 0;
+  public staminaRegenMultiplier = 1.0;
   private oniSpeedMult = 1.0;
   private shadowEnabled = true;
 
@@ -62,6 +69,7 @@ export class PlayerController {
   private readonly keys = new Set<string>();
   private readonly playerGroup: THREE.Group;
   private readonly oniGroup: THREE.Group;
+  private readonly wornDisguiseGroup: THREE.Group;
   private leftArm?: THREE.Group;
   private rightArm?: THREE.Group;
   private leftLeg?: THREE.Group;
@@ -98,7 +106,6 @@ export class PlayerController {
   private virtualMoveX = 0;
   private virtualMoveY = 0;
   private touchSprintActive = false;
-  private touchAutoSprint = false;
   private touchCrouchActive = false;
   private sprintMode: SprintMode = 'hold';
   private pcSprintToggled = false;
@@ -294,6 +301,10 @@ export class PlayerController {
       this.playerGroup.add(this.rightLeg);
     }
 
+    this.wornDisguiseGroup = createWornDisguiseGroup();
+    this.wornDisguiseGroup.rotation.y = Math.PI;
+    this.playerGroup.add(this.wornDisguiseGroup);
+
     this.playerGroup.visible = false;
     scene.add(this.playerGroup);
 
@@ -440,16 +451,40 @@ export class PlayerController {
     this.warpLockTimer = 0;
     this.snareTimer = 0;
     this.oniSpeedMult = 1.0;
+    this.staminaRegenMultiplier = 1.0;
+    this.hasDisguiseMask = false;
+    this.disguiseTimer = 0;
+    this.disguisedTotalSec = 0;
+    this.wornDisguiseGroup.visible = false;
     this.virtualMoveX = 0;
     this.virtualMoveY = 0;
     this.touchSprintActive = false;
-    this.touchAutoSprint = false;
     this.touchCrouchActive = false;
     this.pcSprintToggled = false;
     this.quickTurnRemaining = 0;
     this.oniTauntCrouchEnabled = false;
     this.keys.clear();
     this.syncVisuals(999, false, 0.016);
+  }
+
+  public get isExhausted(): boolean {
+    return this.exhausted;
+  }
+
+  public giveDisguiseMask(): void {
+    this.hasDisguiseMask = true;
+  }
+
+  public activateDisguiseMask(): boolean {
+    if (this.role !== 'survivor' || !this.hasDisguiseMask || this.disguiseTimer > 0) return false;
+    this.hasDisguiseMask = false;
+    this.disguiseTimer = DISGUISE_MASK_DURATION_SEC;
+    this.callbacks.onDisguiseActivate?.();
+    return true;
+  }
+
+  public reduceFlashCooldown(sec: number): void {
+    this.flashCooldown = Math.max(0, this.flashCooldown - Math.max(0, sec));
   }
 
   public setOniTauntMode(enabled: boolean): void {
@@ -478,8 +513,8 @@ export class PlayerController {
     this.touchSprintActive = active;
   }
 
-  public setTouchAutoSprint(active: boolean): void {
-    this.touchAutoSprint = active;
+  public setTouchAutoSprint(_active: boolean): void {
+    // スティック自動ダッシュは廃止（歩き専用）
   }
 
   public toggleTouchSprint(): boolean {
@@ -582,6 +617,10 @@ export class PlayerController {
       this.triggerQuickTurn();
       return;
     }
+    if (code === 'Digit1' && !isRepeat) {
+      this.activateDisguiseMask();
+      return;
+    }
     if (code === 'KeyF') {
       if (this.role === 'oni') {
         this.callbacks.onOniBeam?.();
@@ -671,6 +710,10 @@ export class PlayerController {
     if (this.oniStunTimer > 0) this.oniStunTimer = Math.max(0, this.oniStunTimer - dt);
     if (this.warpLockTimer > 0) this.warpLockTimer = Math.max(0, this.warpLockTimer - dt);
     if (this.snareTimer > 0) this.snareTimer = Math.max(0, this.snareTimer - dt);
+    if (this.disguiseTimer > 0) {
+      this.disguiseTimer = Math.max(0, this.disguiseTimer - dt);
+      this.disguisedTotalSec += dt;
+    }
     if (this.shakeTimer > 0) {
       this.shakeTimer = Math.max(0, this.shakeTimer - dt);
       if (this.shakeTimer === 0) this.shakeIntensity = 0;
@@ -727,7 +770,7 @@ export class PlayerController {
     const shiftHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
     const pcWantSprint = this.sprintMode === 'toggle' ? this.pcSprintToggled : shiftHeld;
     const wantSprint =
-      (pcWantSprint || this.touchSprintActive || this.touchAutoSprint) &&
+      (pcWantSprint || this.touchSprintActive) &&
       !this.isCrouching &&
       this.snareTimer <= 0 &&
       inputMag > 0.25;
@@ -745,7 +788,7 @@ export class PlayerController {
     } else {
       this.isSprinting = false;
       const regen = this.role === 'oni' ? 28 : this.exhausted ? 20 : 24;
-      this.stamina = Math.min(100, this.stamina + regen * dt);
+      this.stamina = Math.min(100, this.stamina + regen * this.staminaRegenMultiplier * dt);
       if (this.exhausted && this.stamina >= 18) {
         this.exhausted = false;
       }
@@ -889,6 +932,12 @@ export class PlayerController {
       } else {
         this.playerGroup.position.set(this.x, this.y, this.z);
         this.playerGroup.rotation.y = this.yaw;
+        this.wornDisguiseGroup.visible = this.disguiseTimer > 0;
+        if (this.disguiseTimer > 0) {
+          const tNow = performance.now();
+          const pivot = this.wornDisguiseGroup.getObjectByName('disguise_mask_pivot');
+          if (pivot) pivot.rotation.z = Math.sin(tNow * 0.009) * 0.14;
+        }
 
         if (this.mixer) {
           this.playerGroup.scale.y = 1.0;

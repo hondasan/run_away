@@ -638,6 +638,195 @@ export class SoundEngine {
     });
   }
 
+  public playUiClick(): void {
+    if (!this.ctx) this.init();
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(340, now + 0.045);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.06, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+    osc.connect(g);
+    g.connect(this.out);
+    osc.start(now);
+    osc.stop(now + 0.055);
+  }
+
+  public playUiConfirm(): void {
+    if (!this.ctx) this.init();
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    [440, 659.25].forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const t = now + idx * 0.055;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.08, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      osc.connect(g);
+      g.connect(this.out);
+      osc.start(t);
+      osc.stop(t + 0.15);
+    });
+  }
+
+  public playUiBack(): void {
+    if (!this.ctx) this.init();
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(360, now);
+    osc.frequency.exponentialRampToValueAtTime(210, now + 0.09);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.07, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+    osc.connect(g);
+    g.connect(this.out);
+    osc.start(now);
+    osc.stop(now + 0.1);
+  }
+
+  public playCountdownTick(isFinal = false): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(isFinal ? 660 : 480, now);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.11, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    osc.connect(g);
+    g.connect(this.out);
+    osc.start(now);
+    osc.stop(now + 0.2);
+  }
+
+  public playCountdownGo(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    [523.25, 783.99, 1046.5].forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const t = now + idx * 0.04;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.11, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+      osc.connect(g);
+      g.connect(this.out);
+      osc.start(t);
+      osc.stop(t + 0.38);
+    });
+  }
+
+  public playSkillReady(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.setValueAtTime(1174.66, now + 0.055);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.065, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    osc.connect(g);
+    g.connect(this.out);
+    osc.start(now);
+    osc.stop(now + 0.22);
+  }
+
+  public playDisguiseActivate(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    [293.66, 392.0, 523.25, 349.23].forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const t = now + idx * 0.065;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(freq, t);
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 1100;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.085, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+      osc.connect(filter);
+      filter.connect(g);
+      g.connect(this.out);
+      osc.start(t);
+      osc.stop(t + 0.18);
+    });
+  }
+
+  public playFinalPhaseCue(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    [130.81, 146.83, 130.81].forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const t = now + idx * 0.18;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(freq, t);
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 540;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.14, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+      osc.connect(filter);
+      filter.connect(g);
+      g.connect(this.out);
+      osc.start(t);
+      osc.stop(t + 0.3);
+    });
+  }
+
+  public playDefeatCue(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    [220, 196, 164.81, 110].forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const t = now + idx * 0.16;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.11, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+      osc.connect(g);
+      g.connect(this.out);
+      osc.start(t);
+      osc.stop(t + 0.38);
+    });
+  }
+
+  public playStampCue(): void {
+    if (!this.ctx) this.init();
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    [659.25, 880].forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const t = now + idx * 0.05;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.075, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+      osc.connect(g);
+      g.connect(this.out);
+      osc.start(t);
+      osc.stop(t + 0.14);
+    });
+  }
+
   private triggerHeartbeat(volume: number): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;

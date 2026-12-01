@@ -334,12 +334,12 @@ export function buildStreetProps(
   });
   const shelterSnowMat = new THREE.MeshStandardMaterial({ color: 0xcfe0f5, roughness: 0.9 });
 
-  for (let i = 5; i < mapData.raw.navNodes.length && hidingSpots.length < 118; i += 7) {
+  for (let i = 3; i < mapData.raw.navNodes.length && hidingSpots.length < 185; i += 5) {
     const n = mapData.raw.navNodes[i];
     if (!inSafeBounds(n.x, n.z, 26)) continue;
     if (Math.hypot(n.x - goal.x, n.z - goal.z) < 28) continue;
 
-    const hCell = `${Math.round(n.x / 68)},${Math.round(n.z / 68)}`;
+    const hCell = `${Math.round(n.x / 46)},${Math.round(n.z / 46)}`;
     if (placedHideCells.has(hCell)) continue;
     placedHideCells.add(hCell);
 

@@ -3,6 +3,26 @@ import type { GameEventMarker, OnlineRule, OnlineWinReason, SpawnArea, TrailPoin
 
 export type RoleAssignment = 'host_oni' | 'host_survivor' | 'random';
 export type OniOrderMode = 'hunt' | 'defend_station' | 'regroup';
+export type StageSize = 'compact' | 'medium' | 'full';
+export type WeatherPreset = 'normal' | 'blizzard' | 'blackout' | 'random';
+export type MatchSeriesFormat = 'free' | 'bo3' | 'bo5';
+export type QuickStampId = 'hello' | 'nice' | 'close' | 'rematch' | 'busted';
+
+export const QUICK_STAMPS: readonly { id: QuickStampId; label: string; emoji: string }[] = [
+  { id: 'hello', label: 'よろしく！', emoji: '👋' },
+  { id: 'nice', label: 'ナイス！', emoji: '✨' },
+  { id: 'close', label: '危なかった！', emoji: '💦' },
+  { id: 'busted', label: 'バレバレだったw', emoji: '🤣' },
+  { id: 'rematch', label: 'もう一戦！', emoji: '🔥' },
+];
+
+export const DISGUISE_MASK_DURATION_SEC = 40;
+
+export interface MaskSpawnInfo {
+  id: number;
+  x: number;
+  z: number;
+}
 
 export const SURVIVAL_TIME_OPTIONS = [60, 120, 180, 300, 420, 600] as const;
 export const ONLINE_AI_SURVIVOR_OPTIONS = [0, 4, 8, 12, 20, 30] as const;
@@ -16,6 +36,10 @@ export interface OnlineRoomConfig {
   area: SpawnArea;
   aiSurvivorCount: number;
   roleAssignment: RoleAssignment;
+  stageSize: StageSize;
+  weather: WeatherPreset;
+  seriesFormat: MatchSeriesFormat;
+  disguiseMaskEnabled: boolean;
 }
 
 export const DEFAULT_ONLINE_CONFIG: OnlineRoomConfig = {
@@ -24,6 +48,10 @@ export const DEFAULT_ONLINE_CONFIG: OnlineRoomConfig = {
   area: 'random',
   aiSurvivorCount: 8,
   roleAssignment: 'host_oni',
+  stageSize: 'medium',
+  weather: 'normal',
+  seriesFormat: 'free',
+  disguiseMaskEnabled: true,
 };
 
 export interface PlayerNetState {
@@ -39,6 +67,7 @@ export interface PlayerNetState {
   st: number;
   sn: number;
   wl: number;
+  dg?: 0 | 1;
 }
 
 export interface AiSurvivorSnap {
@@ -75,7 +104,7 @@ export interface SpawnTransform {
 
 export type SkillReqMessage = {
   t: 'skill_req';
-  kind: 'flash' | 'oni_teleport' | 'oni_pulse' | 'oni_beam' | 'oni_order';
+  kind: 'flash' | 'oni_teleport' | 'oni_pulse' | 'oni_beam' | 'oni_order' | 'disguise';
   ox?: number;
   oy?: number;
   oz?: number;
@@ -97,6 +126,10 @@ export type SkillFxMessage = {
     | 'escape_ai'
     | 'pulse_alert'
     | 'flash_hit_reward'
+    | 'disguise_pickup'
+    | 'disguise_activate'
+    | 'weather_event'
+    | 'final_phase'
     | 'toast';
   ox?: number;
   oy?: number;
@@ -115,7 +148,16 @@ export type SkillFxMessage = {
 export type OnlineMessage =
   | { t: 'hello'; name: string; isHost: boolean }
   | { t: 'room_full' }
-  | { t: 'room_state'; hostName: string; guestName: string; config: OnlineRoomConfig; hostWins: number; guestWins: number }
+  | {
+      t: 'room_state';
+      hostName: string;
+      guestName: string;
+      config: OnlineRoomConfig;
+      hostWins: number;
+      guestWins: number;
+      hostStreak?: number;
+      guestStreak?: number;
+    }
   | {
       t: 'start_match';
       hostRole: PlayerRole;
@@ -126,6 +168,9 @@ export type OnlineMessage =
       survivorVariant: number;
       startAddrHost: string;
       startAddrGuest: string;
+      stageRadius?: number | null;
+      initialWeather?: 'normal' | 'blizzard' | 'blackout';
+      maskSpawns?: MaskSpawnInfo[];
     }
   | {
       t: 'world_snap';
@@ -144,6 +189,9 @@ export type OnlineMessage =
       inf: number;
       esc: number;
       alive: number;
+      masks?: number[];
+      wEvt?: 'none' | 'blizzard' | 'blackout';
+      fin?: 0 | 1;
       gStun: number;
       gSnare: number;
       gWarp: number;
@@ -151,6 +199,7 @@ export type OnlineMessage =
   | { t: 'guest_state'; p: PlayerNetState }
   | SkillReqMessage
   | SkillFxMessage
+  | { t: 'stamp'; from: string; stamp: QuickStampId }
   | {
       t: 'match_end';
       winner: 'oni' | 'survivor';
@@ -161,6 +210,10 @@ export type OnlineMessage =
       nearMissCount: number;
       hostWins: number;
       guestWins: number;
+      minHumanDist?: number;
+      hostStreak?: number;
+      guestStreak?: number;
+      seriesWinner?: 'host' | 'guest' | null;
       hostTrail: TrailPoint[];
       guestTrail: TrailPoint[];
       chaserTrails: TrailPoint[][];

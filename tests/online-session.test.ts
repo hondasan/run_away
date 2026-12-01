@@ -4,10 +4,13 @@ import { NavGraph } from '../src/ai/NavGraph';
 import { SurvivorAI } from '../src/ai/SurvivorAI';
 import {
   OnlineSessionManager,
+  computeMatchHighlights,
   computeOniBeamHumanSnareSec,
   computeOniFrontTauntCamera,
   evaluateOnlineMatchOutcome,
   getOnlinePulseParams,
+  getSeriesWinTarget,
+  getStageRadiusMeters,
   isHumanOniChasingSurvivor,
   resolveMatchRoles,
 } from '../src/online/OnlineSessionManager';
@@ -18,6 +21,7 @@ import {
   generateRoomCode,
   normalizeRoomCode,
   parseRoomCodeFromUrl,
+  type OnlineMessage,
 } from '../src/online/OnlineTypes';
 import { createMockTransportPair } from '../src/online/P2PTransport';
 import { CollisionSystem } from '../src/physics/CollisionSystem';
@@ -326,8 +330,20 @@ describe('オンライン対戦コア仕様と軽量化ロジック', () => {
     const code = await hostSess.createRoom('ホスト', {});
     await guestSess.joinRoom(code, 'ゲスト');
 
-    expect(hostSess.recordMatchWinner(true)).toEqual({ hostWins: 1, guestWins: 0 });
-    expect(hostSess.recordMatchWinner(false)).toEqual({ hostWins: 1, guestWins: 1 });
+    expect(hostSess.recordMatchWinner(true)).toEqual({
+      hostWins: 1,
+      guestWins: 0,
+      hostStreak: 1,
+      guestStreak: 0,
+      seriesWinner: null,
+    });
+    expect(hostSess.recordMatchWinner(false)).toEqual({
+      hostWins: 1,
+      guestWins: 1,
+      hostStreak: 0,
+      guestStreak: 1,
+      seriesWinner: null,
+    });
     hostSess.send({
       t: 'match_end',
       winner: 'oni',
@@ -437,5 +453,73 @@ describe('オンライン対戦コア仕様と軽量化ロジック', () => {
       safeDist: 1.2,
     });
     expect(camWall.camZ).toBeCloseTo(21.2, 5);
+  });
+
+  it('ステージサイズ・円形境界クランプ・BO3/BO5シリーズ・スタンプ・ハイライト・タッチUI設定が動作する', async () => {
+    // 1) ステージサイズ半径
+    expect(getStageRadiusMeters('compact')).toBe(300);
+    expect(getStageRadiusMeters('medium')).toBe(500);
+    expect(getStageRadiusMeters('full')).toBeNull();
+
+    // 2) CollisionSystem 円形エリア境界クランプ
+    const rawMap = createLargeSyntheticMap(0);
+    const mapData = new MapData(rawMap);
+    const collision = new CollisionSystem(mapData);
+    collision.setPlayAreaCircle(0, 0, 120);
+    const clamped = collision.resolveMovement(119, 0, 145, 0, 0.35);
+    expect(Math.hypot(clamped.x, clamped.z)).toBeLessThanOrEqual(120.01);
+    collision.clearPlayAreaCircle();
+    const free = collision.resolveMovement(119, 0, 145, 0, 0.35);
+    expect(free.x).toBeGreaterThan(140);
+
+    // 3) BO3/BO5 シリーズ制・連勝・リセット＆新コンフィグ・スタンプ同期
+    expect(getSeriesWinTarget('free')).toBeNull();
+    expect(getSeriesWinTarget('bo3')).toBe(2);
+    expect(getSeriesWinTarget('bo5')).toBe(3);
+
+    const [hostTr, guestTr] = createMockTransportPair();
+    const guestReceived: OnlineMessage[] = [];
+    const hostSess = new OnlineSessionManager({}, () => hostTr);
+    const guestSess = new OnlineSessionManager({ onMessage: (m) => guestReceived.push(m) }, () => guestTr);
+
+    const code = await hostSess.createRoom('ホスト', {
+      stageSize: 'compact',
+      weather: 'random',
+      seriesFormat: 'bo3',
+      disguiseMaskEnabled: true,
+    });
+    await guestSess.joinRoom(code, 'ゲスト');
+
+    expect(guestSess.getSnapshot().config.stageSize).toBe('compact');
+    expect(guestSess.getSnapshot().config.weather).toBe('random');
+    expect(guestSess.getSnapshot().config.seriesFormat).toBe('bo3');
+    expect(guestSess.getSnapshot().config.disguiseMaskEnabled).toBe(true);
+
+    hostSess.sendStamp('nice');
+    expect(guestReceived.some((m) => m.t === 'stamp' && m.stamp === 'nice' && m.from === 'ホスト')).toBe(true);
+
+    const r1 = hostSess.recordMatchWinner(true);
+    expect(r1).toEqual({ hostWins: 1, guestWins: 0, hostStreak: 1, guestStreak: 0, seriesWinner: null });
+    const r2 = hostSess.recordMatchWinner(true);
+    expect(r2).toEqual({ hostWins: 2, guestWins: 0, hostStreak: 2, guestStreak: 0, seriesWinner: 'host' });
+    hostSess.resetSeriesIfCompleted();
+    expect(hostSess.getSnapshot().hostWins).toBe(0);
+    expect(hostSess.getSnapshot().guestWins).toBe(0);
+
+    // 4) ハイライトバッジ＆デフォルト設定
+    const badges = computeMatchHighlights({
+      winner: 'survivor',
+      localRole: 'survivor',
+      reason: 'escaped_station',
+      elapsedSec: 68,
+      minHumanDist: 2.5,
+      flashHits: 2,
+      sightBreaks: 1,
+      disguisedSec: 25,
+      infectedCount: 1,
+      nearMissCount: 3,
+    });
+    expect(badges).toEqual(['最短接近 2.5m の奇跡', '名優・偽青鬼', '閃光スナイパー']);
+    expect(loadGameSettings().touchUiScale).toBe('normal');
   });
 });
