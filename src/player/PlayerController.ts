@@ -2,11 +2,19 @@ import * as THREE from 'three';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { CollisionSystem } from '../physics/CollisionSystem';
-import type { HidingSpotData } from '../types/map';
+import type { HidingSpotData, SprintMode } from '../types/map';
 import type { MapData } from '../world/MapData';
 
 export type ViewMode = 'fps' | 'tps';
 export type PlayerRole = 'survivor' | 'oni';
+
+/**
+ * タッチスワイプの速度に応じた動的感度カーブ（ゆっくり精密・素早く大きく旋回）。
+ */
+export function computeTouchLookAccel(dx: number, dy: number): number {
+  const mag = Math.hypot(dx, dy);
+  return 0.72 + Math.min(1.13, mag * 0.055);
+}
 
 export interface PlayerCallbacks {
   onFootstep?: (isSprinting: boolean, isCrouching: boolean) => void;
@@ -90,7 +98,11 @@ export class PlayerController {
   private virtualMoveX = 0;
   private virtualMoveY = 0;
   private touchSprintActive = false;
+  private touchAutoSprint = false;
   private touchCrouchActive = false;
+  private sprintMode: SprintMode = 'hold';
+  private pcSprintToggled = false;
+  private quickTurnRemaining = 0;
 
   constructor(
     camera: THREE.PerspectiveCamera,
@@ -430,14 +442,20 @@ export class PlayerController {
     this.virtualMoveX = 0;
     this.virtualMoveY = 0;
     this.touchSprintActive = false;
+    this.touchAutoSprint = false;
     this.touchCrouchActive = false;
+    this.pcSprintToggled = false;
+    this.quickTurnRemaining = 0;
     this.keys.clear();
     this.syncVisuals(999, false, 0.016);
   }
 
   public setPointerLocked(locked: boolean): void {
     this.pointerLocked = locked;
-    if (!locked) this.keys.clear();
+    if (!locked) {
+      this.keys.clear();
+      this.pcSprintToggled = false;
+    }
   }
 
   public setVirtualMove(x: number, y: number): void {
@@ -447,6 +465,30 @@ export class PlayerController {
 
   public setTouchSprint(active: boolean): void {
     this.touchSprintActive = active;
+  }
+
+  public setTouchAutoSprint(active: boolean): void {
+    this.touchAutoSprint = active;
+  }
+
+  public toggleTouchSprint(): boolean {
+    this.touchSprintActive = !this.touchSprintActive;
+    return this.touchSprintActive;
+  }
+
+  public setSprintMode(mode: SprintMode): void {
+    this.sprintMode = mode;
+    this.pcSprintToggled = false;
+  }
+
+  public recoverStamina(amount: number): void {
+    this.stamina = Math.min(100, this.stamina + Math.max(0, amount));
+    this.exhausted = false;
+  }
+
+  public triggerQuickTurn(): void {
+    if (this.hidingSpot || this.quickTurnRemaining > 0.02) return;
+    this.quickTurnRemaining = Math.PI;
   }
 
   public toggleTouchCrouch(): boolean {
@@ -507,7 +549,8 @@ export class PlayerController {
   }
 
   public applyLookDelta(dx: number, dy: number): void {
-    const sens = 0.0042 * this.sensitivityMult;
+    const accel = computeTouchLookAccel(dx, dy);
+    const sens = 0.0042 * this.sensitivityMult * accel;
     this.yaw -= dx * sens;
     this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch - dy * sens));
     if (this.hidingSpot) {
@@ -518,8 +561,16 @@ export class PlayerController {
     }
   }
 
-  public handleKeyDown(code: string): void {
+  public handleKeyDown(code: string, isRepeat = false): void {
     this.keys.add(code);
+    if ((code === 'ShiftLeft' || code === 'ShiftRight') && this.sprintMode === 'toggle' && !isRepeat) {
+      this.pcSprintToggled = !this.pcSprintToggled;
+      return;
+    }
+    if (code === 'KeyX' && !isRepeat) {
+      this.triggerQuickTurn();
+      return;
+    }
     if (code === 'KeyF') {
       if (this.role === 'oni') {
         this.callbacks.onOniBeam?.();
@@ -561,7 +612,7 @@ export class PlayerController {
     }
   }
 
-  public getNearestHidingSpot(maxDist = 3.0): HidingSpotData | null {
+  public getNearestHidingSpot(maxDist = 3.6): HidingSpotData | null {
     let best: HidingSpotData | null = null;
     let bestDist = maxDist;
     for (const spot of this.hidingSpots) {
@@ -589,7 +640,7 @@ export class PlayerController {
       return;
     }
 
-    const spot = this.getNearestHidingSpot(3.0);
+    const spot = this.getNearestHidingSpot(3.6);
     if (!spot) return;
     this.hidingSpot = spot;
     this.flashlightOn = false;
@@ -613,10 +664,16 @@ export class PlayerController {
       this.shakeTimer = Math.max(0, this.shakeTimer - dt);
       if (this.shakeTimer === 0) this.shakeIntensity = 0;
     }
+    if (this.quickTurnRemaining > 0) {
+      const turnStep = Math.min(this.quickTurnRemaining, (Math.PI / 0.16) * dt);
+      this.yaw += turnStep;
+      this.quickTurnRemaining -= turnStep;
+    }
     this.idleBreathTime += dt;
 
     if (this.hidingSpot) {
       this.speed = 0;
+      this.pcSprintToggled = false;
       this.noiseLevel = 0.02;
       this.stamina = Math.min(100, this.stamina + 26 * dt);
       this.syncVisuals(nearestChaserDist, flickerOnNear, dt);
@@ -626,6 +683,7 @@ export class PlayerController {
     if (this.warpLockTimer > 0) {
       this.speed = 0;
       this.isSprinting = false;
+      this.pcSprintToggled = false;
       this.noiseLevel = 0.05;
       this.stamina = Math.min(100, this.stamina + 18 * dt);
       this.syncVisuals(nearestChaserDist, flickerOnNear, dt);
@@ -652,8 +710,13 @@ export class PlayerController {
 
     const inputMag = Math.min(1, Math.hypot(moveForward, moveRight));
     const moving = inputMag > 0.08;
+    if (!moving || this.isCrouching || this.exhausted || this.snareTimer > 0) {
+      this.pcSprintToggled = false;
+    }
+    const shiftHeld = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const pcWantSprint = this.sprintMode === 'toggle' ? this.pcSprintToggled : shiftHeld;
     const wantSprint =
-      (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchSprintActive) &&
+      (pcWantSprint || this.touchSprintActive || this.touchAutoSprint) &&
       !this.isCrouching &&
       this.snareTimer <= 0 &&
       inputMag > 0.25;

@@ -131,7 +131,7 @@ export class RemoteEntityInterpolator {
     this.remoteInterp.speed = state.spd;
   }
 
-  public pushAiSnapshots(survs: AiSurvivorSnap[], chasers: AiChaserSnap[]): void {
+  public pushAiSnapshots(survs: AiSurvivorSnap[], chasers: AiChaserSnap[], fullSurvs = true): void {
     const seenSurv = new Set<number>();
     for (const s of survs) {
       seenSurv.add(s.id);
@@ -162,10 +162,12 @@ export class RemoteEntityInterpolator {
       applySnapToInterp(entry.interp, s.x, s.y, s.z, s.yaw);
       entry.interp.speed = s.spd;
     }
-    for (const [id, entry] of this.aiSurvivors.entries()) {
-      if (!seenSurv.has(id)) {
-        this.scene.remove(entry.mesh.group);
-        this.aiSurvivors.delete(id);
+    if (fullSurvs) {
+      for (const [id, entry] of this.aiSurvivors.entries()) {
+        if (!seenSurv.has(id)) {
+          this.scene.remove(entry.mesh.group);
+          this.aiSurvivors.delete(id);
+        }
       }
     }
 
@@ -217,8 +219,24 @@ export class RemoteEntityInterpolator {
     };
   }
 
-  public getAiChaserPositions(): { x: number; y: number; z: number; isChasing: boolean; isStunned: boolean; speed: number }[] {
-    const out: { x: number; y: number; z: number; isChasing: boolean; isStunned: boolean; speed: number }[] = [];
+  public getAiChaserPositions(): {
+    x: number;
+    y: number;
+    z: number;
+    isChasing: boolean;
+    isStunned: boolean;
+    isTargetingHuman: boolean;
+    speed: number;
+  }[] {
+    const out: {
+      x: number;
+      y: number;
+      z: number;
+      isChasing: boolean;
+      isStunned: boolean;
+      isTargetingHuman: boolean;
+      speed: number;
+    }[] = [];
     for (const e of this.aiChasers.values()) {
       out.push({
         x: e.interp.x,
@@ -226,6 +244,7 @@ export class RemoteEntityInterpolator {
         z: e.interp.z,
         isChasing: e.snap.ch === 1,
         isStunned: e.snap.st === 1,
+        isTargetingHuman: e.snap.th === 1,
         speed: e.interp.speed,
       });
     }
@@ -323,21 +342,24 @@ export class RemoteEntityInterpolator {
           crouching,
           flashlightOn,
           isLocalOni && pulseActive && !hidden,
-          isSnared
+          isSnared,
+          Math.hypot(this.remoteInterp.x - localX, this.remoteInterp.z - localZ)
         );
-        this.remoteInterp.stepAccum += Math.hypot(this.remoteInterp.x - prevRx, this.remoteInterp.z - prevRz);
-        if (this.remoteInterp.stepAccum >= 0.75) {
-          this.remoteInterp.stepAccum = 0;
-          const surf = mapData.isPointOnCarriageway(this.remoteInterp.x, this.remoteInterp.z, 0) ? 0.145 : 0.275;
-          footprints?.addStep(
-            this.remoteInterp.x,
-            this.remoteInterp.y,
-            this.remoteInterp.z,
-            this.remoteInterp.yaw,
-            true,
-            1.0,
-            surf
-          );
+        if (!crouching) {
+          this.remoteInterp.stepAccum += Math.hypot(this.remoteInterp.x - prevRx, this.remoteInterp.z - prevRz);
+          if (this.remoteInterp.stepAccum >= 0.75) {
+            this.remoteInterp.stepAccum = 0;
+            const surf = mapData.isPointOnCarriageway(this.remoteInterp.x, this.remoteInterp.z, 0) ? 0.145 : 0.275;
+            footprints?.addStep(
+              this.remoteInterp.x,
+              this.remoteInterp.y,
+              this.remoteInterp.z,
+              this.remoteInterp.yaw,
+              true,
+              1.0,
+              surf
+            );
+          }
         }
         if (emitBreath && Math.hypot(this.remoteInterp.x - localX, this.remoteInterp.z - localZ) < 42) {
           breaths?.spawn(
@@ -365,7 +387,8 @@ export class RemoteEntityInterpolator {
       const pz = entry.interp.z;
       stepInterp(entry.interp, dt);
       const s = entry.snap;
-      entry.mesh.group.visible = s.hd !== 1;
+      const camDist = Math.hypot(entry.interp.x - localX, entry.interp.z - localZ);
+      entry.mesh.group.visible = s.hd !== 1 && camDist <= 95;
       entry.mesh.update(
         dt,
         entry.interp.x,
@@ -376,17 +399,19 @@ export class RemoteEntityInterpolator {
         s.hd === 1,
         s.fl === 1,
         isLocalOni && pulseActive && s.hd !== 1,
-        s.sn === 1
+        s.sn === 1,
+        camDist
       );
       if (s.hd !== 1) {
-        entry.interp.stepAccum += Math.hypot(entry.interp.x - px, entry.interp.z - pz);
-        if (entry.interp.stepAccum >= 0.75) {
-          entry.interp.stepAccum = 0;
-          const surf = mapData.isPointOnCarriageway(entry.interp.x, entry.interp.z, 0) ? 0.145 : 0.275;
-          footprints?.addStep(entry.interp.x, entry.interp.y, entry.interp.z, entry.interp.yaw, true, 1.0, surf);
+        if (camDist < 70) {
+          entry.interp.stepAccum += Math.hypot(entry.interp.x - px, entry.interp.z - pz);
+          if (entry.interp.stepAccum >= 0.75) {
+            entry.interp.stepAccum = 0;
+            const surf = mapData.isPointOnCarriageway(entry.interp.x, entry.interp.z, 0) ? 0.145 : 0.275;
+            footprints?.addStep(entry.interp.x, entry.interp.y, entry.interp.z, entry.interp.yaw, true, 1.0, surf);
+          }
         }
-        const d = Math.hypot(entry.interp.x - localX, entry.interp.z - localZ);
-        if (emitBreath && d < 42) {
+        if (emitBreath && camDist < 42) {
           breaths?.spawn(
             entry.interp.x,
             entry.interp.y + 1.54,
@@ -395,8 +420,8 @@ export class RemoteEntityInterpolator {
             Math.cos(entry.interp.yaw)
           );
         }
-        if (s.fl === 1 && d < 48) {
-          lightCandidates.push({ x: entry.interp.x, y: entry.interp.y, z: entry.interp.z, d });
+        if (s.fl === 1 && camDist < 48) {
+          lightCandidates.push({ x: entry.interp.x, y: entry.interp.y, z: entry.interp.z, d: camDist });
         }
       }
     }
@@ -421,6 +446,7 @@ export class RemoteEntityInterpolator {
       const pz = entry.interp.z;
       stepInterp(entry.interp, dt);
       const c = entry.snap;
+      const camDist = Math.hypot(entry.interp.x - localX, entry.interp.z - localZ);
       entry.mesh.update(
         dt,
         entry.interp.x,
@@ -432,14 +458,17 @@ export class RemoteEntityInterpolator {
         localX,
         localZ,
         c.st === 1,
-        c.al === 1
+        c.al === 1,
+        camDist
       );
-      entry.interp.stepAccum += Math.hypot(entry.interp.x - px, entry.interp.z - pz);
-      if (entry.interp.stepAccum >= 0.92) {
-        entry.interp.stepAccum = 0;
-        footprints?.addStep(entry.interp.x, entry.interp.y, entry.interp.z, entry.interp.yaw, false, 1.35);
+      if (camDist < 70) {
+        entry.interp.stepAccum += Math.hypot(entry.interp.x - px, entry.interp.z - pz);
+        if (entry.interp.stepAccum >= 0.92) {
+          entry.interp.stepAccum = 0;
+          footprints?.addStep(entry.interp.x, entry.interp.y, entry.interp.z, entry.interp.yaw, false, 1.35);
+        }
       }
-      if (emitBreath && Math.hypot(entry.interp.x - localX, entry.interp.z - localZ) < 42) {
+      if (emitBreath && camDist < 42) {
         breaths?.spawn(
           entry.interp.x,
           entry.interp.y + 2.18,

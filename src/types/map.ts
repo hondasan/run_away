@@ -16,6 +16,9 @@ export interface OnlineResultSummary {
   localName: string;
   opponentName: string;
   isHost: boolean;
+  nearMissCount: number;
+  hostWins: number;
+  guestWins: number;
 }
 
 export type AchievementId =
@@ -214,7 +217,7 @@ export interface TrailPoint {
 export interface GameEventMarker {
   x: number;
   z: number;
-  kind: 'infect' | 'escape';
+  kind: 'infect' | 'escape' | 'near_miss';
 }
 
 export interface GameResult {
@@ -232,6 +235,7 @@ export interface GameResult {
   rank: 'S' | 'A' | 'B' | 'C';
   isNewBest: boolean;
   playerTrail: TrailPoint[];
+  opponentTrail?: TrailPoint[];
   chaserTrails: TrailPoint[][];
   survivorTrails?: TrailPoint[][];
   survivorCount?: number;
@@ -242,11 +246,14 @@ export interface GameResult {
   online?: OnlineResultSummary;
 }
 
+export type SprintMode = 'hold' | 'toggle';
+
 export interface GameSettings {
   masterVolume: number;
   mouseSensitivity: number;
   quality: GraphicsQuality;
   cameraShake: 'mild' | 'off';
+  sprintMode: SprintMode;
 }
 
 function getDefaultQuality(): GraphicsQuality {
@@ -261,6 +268,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   mouseSensitivity: 1.0,
   quality: getDefaultQuality(),
   cameraShake: 'mild',
+  sprintMode: 'hold',
 };
 
 export interface BestRecord {
@@ -289,6 +297,7 @@ export function loadGameSettings(): GameSettings {
           ? parsed.quality
           : DEFAULT_GAME_SETTINGS.quality,
       cameraShake: parsed.cameraShake === 'off' ? 'off' : 'mild',
+      sprintMode: parsed.sprintMode === 'toggle' ? 'toggle' : 'hold',
     };
   } catch {
     return { ...DEFAULT_GAME_SETTINGS };

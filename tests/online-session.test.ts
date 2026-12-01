@@ -5,9 +5,13 @@ import {
   OnlineSessionManager,
   computeOniBeamHumanSnareSec,
   evaluateOnlineMatchOutcome,
+  getOnlinePulseParams,
+  isHumanOniChasingSurvivor,
   resolveMatchRoles,
 } from '../src/online/OnlineSessionManager';
 import {
+  MAX_ONLINE_ALLY_CHASERS,
+  ONLINE_AI_SURVIVOR_OPTIONS,
   buildInviteUrl,
   generateRoomCode,
   normalizeRoomCode,
@@ -15,7 +19,8 @@ import {
 } from '../src/online/OnlineTypes';
 import { createMockTransportPair } from '../src/online/P2PTransport';
 import { CollisionSystem } from '../src/physics/CollisionSystem';
-import type { BuildingData, SumikawaMapData } from '../src/types/map';
+import { computeTouchLookAccel } from '../src/player/PlayerController';
+import { loadGameSettings, type BuildingData, type SumikawaMapData } from '../src/types/map';
 import { MapData } from '../src/world/MapData';
 
 function createLargeSyntheticMap(houseCount: number): SumikawaMapData {
@@ -249,5 +254,99 @@ describe('オンライン対戦コア仕様と軽量化ロジック', () => {
     expect(mapA.raw.buildings.some((b) => b.brand === 'セイコーマート')).toBe(true);
     // ホスト・ゲストで100%同一の結果になること
     expect(mapA.raw.buildings.length).toBe(mapB.raw.buildings.length);
+  });
+
+  it('気配パルスバランス・チェイス誤爆防止・勝敗スコア・タッチ加速・AI上限が仕様通り動く', async () => {
+    expect(getOnlinePulseParams()).toEqual({ cooldownSec: 28, durationSec: 5.0 });
+    expect(ONLINE_AI_SURVIVOR_OPTIONS).toEqual([0, 4, 8, 12, 20, 30]);
+    expect(MAX_ONLINE_ALLY_CHASERS).toBe(12);
+    expect(loadGameSettings().sprintMode).toBe('hold');
+
+    // 遠距離ダッシュはチェイスにならない
+    expect(
+      isHumanOniChasingSurvivor({
+        oniX: 0,
+        oniZ: 0,
+        oniModelYaw: 0,
+        oniSpeed: 6.5,
+        survX: 0,
+        survZ: 45,
+        hasLineOfSight: true,
+      })
+    ).toBe(false);
+
+    // 20m・視線あり・正面方向ならチェイス扱い
+    expect(
+      isHumanOniChasingSurvivor({
+        oniX: 0,
+        oniZ: 0,
+        oniModelYaw: 0,
+        oniSpeed: 3.0,
+        survX: 0,
+        survZ: 20,
+        hasLineOfSight: true,
+      })
+    ).toBe(true);
+
+    // 20m・視線あっても後ろ向きならチェイスにならない
+    expect(
+      isHumanOniChasingSurvivor({
+        oniX: 0,
+        oniZ: 0,
+        oniModelYaw: Math.PI,
+        oniSpeed: 6.0,
+        survX: 0,
+        survZ: 20,
+        hasLineOfSight: true,
+      })
+    ).toBe(false);
+
+    // 12m・視線切れでも正面へ走って接近中ならチェイス扱い
+    expect(
+      isHumanOniChasingSurvivor({
+        oniX: 0,
+        oniZ: 0,
+        oniModelYaw: 0,
+        oniSpeed: 5.5,
+        survX: 0,
+        survZ: 12,
+        hasLineOfSight: false,
+      })
+    ).toBe(true);
+
+    // タッチ視点加速：小さな微調整と素早い振り返りで倍率が変わる
+    expect(computeTouchLookAccel(1, 0)).toBeLessThan(computeTouchLookAccel(24, 0));
+
+    // ルーム連戦スコア同期＆退出時リセット
+    const [hostTr, guestTr] = createMockTransportPair();
+    const hostSess = new OnlineSessionManager({}, () => hostTr);
+    const guestSess = new OnlineSessionManager({}, () => guestTr);
+    const code = await hostSess.createRoom('ホスト', {});
+    await guestSess.joinRoom(code, 'ゲスト');
+
+    expect(hostSess.recordMatchWinner(true)).toEqual({ hostWins: 1, guestWins: 0 });
+    expect(hostSess.recordMatchWinner(false)).toEqual({ hostWins: 1, guestWins: 1 });
+    hostSess.send({
+      t: 'match_end',
+      winner: 'oni',
+      reason: 'caught_by_oni',
+      elapsedSec: 50,
+      infectedCount: 2,
+      escapedCount: 0,
+      nearMissCount: 1,
+      hostWins: 1,
+      guestWins: 1,
+      hostTrail: [],
+      guestTrail: [],
+      chaserTrails: [],
+      survivorTrails: [],
+      eventMarkers: [],
+    });
+    expect(guestSess.getSnapshot().hostWins).toBe(1);
+    expect(guestSess.getSnapshot().guestWins).toBe(1);
+
+    hostSess.leaveRoom();
+    expect(hostSess.getSnapshot().hostWins).toBe(0);
+    expect(hostSess.getSnapshot().guestWins).toBe(0);
   });
 });

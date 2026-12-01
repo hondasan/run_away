@@ -44,6 +44,7 @@ export class SurvivorAI {
   private readonly sprintSpeed: number;
   private readonly flashMaxCd: number;
   private readonly goalNodeId: number;
+  private readonly repathScale: number;
 
   private path: number[] = [];
   private pathIndex = 0;
@@ -66,9 +67,11 @@ export class SurvivorAI {
     hidingSpots: HidingSpotData[],
     walkSpeed = 3.65,
     sprintSpeed = 6.15,
-    roleOverride?: SurvivorRole
+    roleOverride?: SurvivorRole,
+    repathScale = 1.0
   ) {
     this.id = id;
+    this.repathScale = Math.max(1.0, repathScale);
     this.role = roleOverride ?? ROLE_CYCLE[id % ROLE_CYCLE.length];
     this.x = spawnX;
     this.z = spawnZ;
@@ -92,8 +95,8 @@ export class SurvivorAI {
 
     const goal = mapData.getGoalPosition();
     this.goalNodeId = navGraph.findNearestNode(goal.x, goal.z);
-    // 同フレームでの A* 集中を防ぐジッター初期化
-    this.repathTimer = (id % 5) * 0.35;
+    // 同フレームでの A* 集中を防ぐジッター初期化（最大30人分散）
+    this.repathTimer = (id % 12) * 0.28;
     this.repathToStation();
   }
 
@@ -273,7 +276,7 @@ export class SurvivorAI {
         this.stamina = Math.min(100, this.stamina + 14 * dt);
       }
       if (this.repathTimer <= 0) {
-        this.repathTimer = 1.45;
+        this.repathTimer = 1.45 * this.repathScale;
         this.repathEvade(nearestOni, goalPos);
       }
     } else {
@@ -291,7 +294,7 @@ export class SurvivorAI {
       }
 
       if (this.repathTimer <= 0 || (!allowStationEscape && this.pathIndex >= this.path.length)) {
-        this.repathTimer = allowStationEscape ? 3.2 : 4.2;
+        this.repathTimer = (allowStationEscape ? 3.2 : 4.2) * this.repathScale;
         if (allowStationEscape) {
           this.repathToStation();
         } else {

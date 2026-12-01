@@ -13,6 +13,7 @@ export class SurvivorMesh {
   private readonly beamMesh: THREE.Mesh;
   private readonly pulseRing: THREE.Mesh;
   private readonly snareRing: THREE.Mesh;
+  private lodAnimAccum = 0;
 
   constructor(variant: number, playerGltf?: GLTF | null) {
     const coatTint = COAT_TINTS[variant % COAT_TINTS.length];
@@ -131,8 +132,14 @@ export class SurvivorMesh {
     crouching: boolean,
     flashlightOn: boolean,
     pulseVisible: boolean,
-    isSnared = false
+    isSnared = false,
+    camDist = 0
   ): void {
+    if (camDist > 95) {
+      this.group.visible = false;
+      return;
+    }
+
     this.group.position.set(x, y, z);
     this.group.rotation.y = yaw;
     this.beamMesh.visible = flashlightOn && !crouching;
@@ -147,6 +154,13 @@ export class SurvivorMesh {
     }
 
     if (this.mixer) {
+      if (camDist > 45) {
+        this.lodAnimAccum += dt;
+        if (this.lodAnimAccum < 0.066) return;
+      }
+      const animDt = camDist > 45 ? this.lodAnimAccum : dt;
+      this.lodAnimAccum = 0;
+
       const nextClip = crouching
         ? 'Crouch'
         : speed > 0.35
@@ -166,7 +180,7 @@ export class SurvivorMesh {
         else if (nextClip === 'Walk') nextAction.timeScale = Math.max(0.75, speed / 3.9);
         else nextAction.timeScale = 1.0;
       }
-      this.mixer.update(dt);
+      this.mixer.update(animDt);
     }
   }
 }

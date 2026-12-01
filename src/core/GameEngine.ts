@@ -21,10 +21,13 @@ import {
   OnlineSessionManager,
   computeOniBeamHumanSnareSec,
   evaluateOnlineMatchOutcome,
+  getOnlinePulseParams,
+  isHumanOniChasingSurvivor,
   resolveMatchRoles,
 } from '../online/OnlineSessionManager';
 import {
   DEFAULT_ONLINE_CONFIG,
+  MAX_ONLINE_ALLY_CHASERS,
   parseRoomCodeFromUrl,
   round2,
   type AiChaserSnap,
@@ -123,7 +126,7 @@ export class GameEngine {
   private activeChaserCount = 1;
   private activeSurvivorCount = 5;
   private settings: GameSettings = loadGameSettings();
-  private chasers: { id: number; ai: ChaserAI; mesh: ChaserMesh; stepAccum: number }[] = [];
+  private chasers: { id: number; ai: ChaserAI; mesh: ChaserMesh; stepAccum: number; targetingHuman: boolean }[] = [];
   private nextChaserId = 1;
   private survivors: { ai: SurvivorAI; mesh: SurvivorMesh; stepAccum: number }[] = [];
   private chaserGltfAsset: GLTF | null = null;
@@ -148,12 +151,20 @@ export class GameEngine {
   private onlineGuestWarpPending = 0;
   private onlineMatchEnded = false;
   private onlineJumpscarePos: { x: number; y: number; z: number; yaw: number } | null = null;
+  private onlineChaseGraceTimer = 0;
+  private wasOnlineChasing = false;
+  private onlineNearMissCount = 0;
+  private nearMissCooldown = 0;
+  private worldSnapSeq = 0;
   private pendingOnlineResult: {
     winner: 'oni' | 'survivor';
     reason: OnlineWinReason;
     elapsedSec: number;
     infectedCount: number;
     escapedCount: number;
+    nearMissCount: number;
+    hostWins: number;
+    guestWins: number;
     hostTrail: TrailPoint[];
     guestTrail: TrailPoint[];
     chaserTrails: TrailPoint[][];
@@ -261,6 +272,9 @@ export class GameEngine {
       onTouchMove: (x, y) => this.player?.setVirtualMove(x, y),
       onTouchLook: (dx, dy) => this.player?.applyLookDelta(dx, dy),
       onTouchSprintChange: (active) => this.player?.setTouchSprint(active),
+      onTouchSprintToggle: () => this.player?.toggleTouchSprint() ?? false,
+      onTouchAutoSprintChange: (active) => this.player?.setTouchAutoSprint(active),
+      onTouchQuickTurn: () => this.player?.triggerQuickTurn(),
       onTouchCrouchToggle: () => this.player?.toggleTouchCrouch() ?? false,
       onTouchFlashlightToggle: () => this.player?.toggleFlashlight(),
       onTouchFlashStrobe: () => this.player?.triggerFlashStrobe(),
@@ -446,6 +460,7 @@ export class GameEngine {
     this.sound.setMasterVolume(settings.masterVolume);
     this.player?.setSensitivityMultiplier(settings.mouseSensitivity);
     this.player?.setCameraShakeEnabled(settings.cameraShake === 'mild');
+    this.player?.setSprintMode(settings.sprintMode);
 
     if (settings.quality === 'low') {
       this.usePostProcessing = false;
@@ -543,7 +558,7 @@ export class GameEngine {
         const ai = new ChaserAI(en.x, en.z, this.mapData, this.navGraph, this.collision, cfg);
         const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
         this.scene.add(mesh.group);
-        this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0 });
+        this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0, targetingHuman: false });
       }
       this.playerTrail = [{ x: spawnNode.x, z: spawnNode.z }];
       this.chaserTrails = this.chasers.map((c) => [{ x: c.ai.x, z: c.ai.z }]);
@@ -714,9 +729,16 @@ export class GameEngine {
       }
     });
 
-    this.renderer.domElement.addEventListener('mousedown', () => {
-      if (this.phase === 'playing' && !this.onlineMenuOpen && document.pointerLockElement !== this.renderer.domElement) {
-        this.isDraggingLook = true;
+    this.renderer.domElement.addEventListener('mousedown', (e) => {
+      if (this.phase === 'playing' && !this.onlineMenuOpen) {
+        if (e.button === 1) {
+          e.preventDefault();
+          this.player.triggerQuickTurn();
+          return;
+        }
+        if (document.pointerLockElement !== this.renderer.domElement) {
+          this.isDraggingLook = true;
+        }
       }
     });
 
@@ -750,10 +772,10 @@ export class GameEngine {
         }
       }
       if (this.phase === 'playing' && !this.onlineMenuOpen) {
-        if (e.code === 'KeyM') {
+        if (e.code === 'KeyM' && !e.repeat) {
           this.ui.cycleMapMode();
         }
-        this.player.handleKeyDown(e.code);
+        this.player.handleKeyDown(e.code, e.repeat);
       }
     });
 
@@ -1121,19 +1143,22 @@ export class GameEngine {
     this.scene.remove(entry.mesh.group);
     this.eventMarkers.push({ x: s.x, z: s.z, kind: 'infect' });
 
-    const skinPbr = this.textures.getChaserSkinPBR();
-    const oniCfg = {
-      ...DIFFICULTY_CONFIG.hard,
-      chaserWalkSpeed: 3.9,
-      chaserChaseSpeed: 6.35,
-      visionRange: 30,
-      hearingRunRange: 32,
-    };
-    const ai = new ChaserAI(s.x, s.z, this.mapData, this.navGraph, this.collision, oniCfg);
-    const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
-    this.scene.add(mesh.group);
-    this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0 });
-    this.chaserTrails.push([{ x: s.x, z: s.z }]);
+    const canSpawnAlly = this.mode !== 'online' || this.chasers.length < MAX_ONLINE_ALLY_CHASERS;
+    if (canSpawnAlly) {
+      const skinPbr = this.textures.getChaserSkinPBR();
+      const oniCfg = {
+        ...DIFFICULTY_CONFIG.hard,
+        chaserWalkSpeed: 3.9,
+        chaserChaseSpeed: 6.35,
+        visionRange: 30,
+        hearingRunRange: 32,
+      };
+      const ai = new ChaserAI(s.x, s.z, this.mapData, this.navGraph, this.collision, oniCfg);
+      const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
+      this.scene.add(mesh.group);
+      this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0, targetingHuman: false });
+      this.chaserTrails.push([{ x: s.x, z: s.z }]);
+    }
     this.sound.playInfectionConvert();
 
     const prevLevel = this.oniLevel;
@@ -1170,11 +1195,15 @@ export class GameEngine {
         return;
       }
     }
+    const actualToastMsg =
+      this.mode === 'online' && !canSpawnAlly
+        ? `仲間鬼は上限(${MAX_ONLINE_ALLY_CHASERS}体)！捕獲で鬼Lv.${this.oniLevel}へ強化！`
+        : toastMsg;
     if (this.mode !== 'online' || this.onlineLocalRole === 'oni') {
-      this.ui.showChaseToast(toastMsg, 'safe', 2.6);
+      this.ui.showChaseToast(actualToastMsg, 'safe', 2.6);
     }
     if (this.mode === 'online' && this.onlineLocalRole === 'survivor') {
-      this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'safe', msg: toastMsg });
+      this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'safe', msg: actualToastMsg });
     }
   }
 
@@ -1214,7 +1243,7 @@ export class GameEngine {
     this.prevPlayerX = this.player.x;
     this.prevPlayerZ = this.player.z;
 
-    if (!this.player.hidingSpot && stepDelta > 0.001) {
+    if (!this.player.hidingSpot && !this.player.isCrouching && stepDelta > 0.001) {
       this.playerStepAccum += stepDelta;
       if (this.playerStepAccum >= 0.72) {
         this.playerStepAccum = 0;
@@ -1390,7 +1419,7 @@ export class GameEngine {
       this.sound.updateProximity(dt, false, 999, 0, false);
     }
 
-    const nearbyHide = this.mode === 'escape' && !this.player.hidingSpot ? this.player.getNearestHidingSpot(3.0) : null;
+    const nearbyHide = this.mode === 'escape' && !this.player.hidingSpot ? this.player.getNearestHidingSpot(3.6) : null;
     const location = this.getCachedLocation(dt);
     const activeSurvivors = this.survivors.filter((s) => s.ai.isActive());
     let nearestStationDist = 999;
@@ -1814,8 +1843,9 @@ export class GameEngine {
       survPool.length >= cfg.aiSurvivorCount + 1 ? survPool : this.mapData.getSpawnCandidates(280, 920, 'random');
 
     const usedPositions: { x: number; z: number }[] = [];
+    const spreadDist = cfg.aiSurvivorCount > 12 ? 32 : 75;
     const pickSpreadNode = () => {
-      const spread = baseSurvPool.filter((n) => usedPositions.every((p) => Math.hypot(n.x - p.x, n.z - p.z) >= 75));
+      const spread = baseSurvPool.filter((n) => usedPositions.every((p) => Math.hypot(n.x - p.x, n.z - p.z) >= spreadDist));
       const pool = spread.length > 0 ? spread : baseSurvPool;
       const picked = pool[Math.floor(Math.random() * pool.length)];
       usedPositions.push({ x: picked.x, z: picked.z });
@@ -1837,8 +1867,9 @@ export class GameEngine {
 
     this.prepareOnlineMatchCommon(cfg, hostRole, survivorVariant, hostSpawn, guestSpawn, startAddrHost);
 
-    // ホストのみ AI 逃走者を生成
-    this.activeSurvivorCount = Math.max(0, Math.min(8, cfg.aiSurvivorCount));
+    // ホストのみ AI 逃走者を生成（最大30人対応＆人数に応じて探索頻度をスケーリング）
+    this.activeSurvivorCount = Math.max(0, Math.min(30, cfg.aiSurvivorCount));
+    const repathScale = this.activeSurvivorCount >= 16 ? 1.55 : this.activeSurvivorCount >= 10 ? 1.25 : 1.0;
     for (let i = 0; i < this.activeSurvivorCount; i++) {
       const sn = pickSpreadNode();
       const ai = new SurvivorAI(
@@ -1848,7 +1879,8 @@ export class GameEngine {
         this.mapData,
         this.navGraph,
         this.collision,
-        this.propsCtrl.hidingSpots
+        this.propsCtrl.hidingSpots,
+        repathScale
       );
       const mesh = new SurvivorMesh(i, this.playerGltfAsset);
       this.scene.add(mesh.group);
@@ -1948,6 +1980,11 @@ export class GameEngine {
     this.infectedCount = 0;
     this.escapedCount = 0;
     this.activeSurvivorCount = cfg.aiSurvivorCount;
+    this.onlineChaseGraceTimer = 0;
+    this.wasOnlineChasing = false;
+    this.onlineNearMissCount = 0;
+    this.nearMissCooldown = 0;
+    this.worldSnapSeq = 0;
     this.playerTrail = [{ x: localSpawn.x, z: localSpawn.z }];
     this.chaserTrails = [];
     this.survivorTrails = [];
@@ -2011,7 +2048,7 @@ export class GameEngine {
       if (msg.gWarp > 0) this.player.applyWarpLock(msg.gWarp);
 
       this.remoteInterp.pushRemotePlayerState(msg.host);
-      this.remoteInterp.pushAiSnapshots(msg.survs, msg.chasers);
+      this.remoteInterp.pushAiSnapshots(msg.survs, msg.chasers, msg.fullSurvs !== 0);
       return;
     }
 
@@ -2108,6 +2145,16 @@ export class GameEngine {
       }
     } else if (fx.kind === 'infect_ai') {
       this.sound.playInfectionConvert();
+    } else if (fx.kind === 'pulse_alert') {
+      if (this.onlineLocalRole === 'survivor') {
+        this.sound.playPulseWarningForSurvivor();
+        this.ui.showChaseToast('鬼が気配パルスを発動！物陰 [E] に隠れろ！', 'danger', 3.0);
+      }
+    } else if (fx.kind === 'flash_hit_reward') {
+      if (this.onlineLocalRole === 'survivor') {
+        this.player.recoverStamina(45);
+        this.player.triggerAdrenaline(2.5);
+      }
     } else if (fx.kind === 'toast' && fx.msg) {
       if (
         fx.target === 'all' ||
@@ -2202,7 +2249,13 @@ export class GameEngine {
     if (hitAny) {
       this.flashHits++;
       this.sound.playChaserStunned();
-      const msg = '閃光ヒット！鬼がひるんだ！今のうちに距離を取れ！';
+      if (byHost) {
+        this.player.recoverStamina(45);
+        this.player.triggerAdrenaline(2.5);
+      } else {
+        this.sendSkillFx({ t: 'skill_fx', kind: 'flash_hit_reward' });
+      }
+      const msg = '閃光ヒット！スタミナ+45＆一時加速！今のうちに距離を取れ！';
       if (byHost) this.ui.showChaseToast(msg, 'flash', 2.4);
       else this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'survivor', tone: 'flash', msg });
     } else {
@@ -2295,14 +2348,21 @@ export class GameEngine {
 
   private executeOnlinePulse(byHost: boolean): void {
     if (this.oniPulseCooldown > 0) return;
-    this.oniPulseCooldown = Math.max(7.5, 10 - (this.oniLevel - 1) * 0.5);
-    this.oniPulseActiveTimer = Math.min(8.5, 6.0 + (this.oniLevel - 1) * 0.5);
+    const { cooldownSec, durationSec } = getOnlinePulseParams();
+    this.oniPulseCooldown = cooldownSec;
+    this.oniPulseActiveTimer = durationSec;
     const msg = '気配パルス発動！（物陰の完全隠密は反応しない）';
     if (byHost) {
       this.sound.playOniPulse();
       this.ui.showChaseToast(msg, 'danger', 2.4);
     } else {
       this.sendSkillFx({ t: 'skill_fx', kind: 'toast', target: 'oni', tone: 'danger', msg });
+    }
+    if (this.onlineHostRole === 'survivor') {
+      this.sound.playPulseWarningForSurvivor();
+      this.ui.showChaseToast('鬼が気配パルスを発動！物陰 [E] に隠れろ！', 'danger', 3.0);
+    } else {
+      this.sendSkillFx({ t: 'skill_fx', kind: 'pulse_alert' });
     }
   }
 
@@ -2447,6 +2507,7 @@ export class GameEngine {
     if (this.oniPulseActiveTimer > 0) this.oniPulseActiveTimer = Math.max(0, this.oniPulseActiveTimer - dt);
     if (this.oniBeamCooldown > 0) this.oniBeamCooldown = Math.max(0, this.oniBeamCooldown - dt);
     if (this.stationWarnCooldown > 0) this.stationWarnCooldown = Math.max(0, this.stationWarnCooldown - dt);
+    if (this.nearMissCooldown > 0) this.nearMissCooldown = Math.max(0, this.nearMissCooldown - dt);
 
     const isHost = this.onlineSession.getSnapshot().isHost;
     const isLocalOni = this.onlineLocalRole === 'oni';
@@ -2454,6 +2515,7 @@ export class GameEngine {
     // ローカルプレイヤー近接脅威（自分が逃走者のとき相手鬼＆仲間AI鬼から計算）
     let nearestDist = Infinity;
     let nearestThreat: { x: number; z: number } | null = null;
+    let rawAnyChasing = false;
     let anyChasing = false;
     let anyMoving = false;
     let anyStunned = false;
@@ -2465,7 +2527,29 @@ export class GameEngine {
         nearestDist = dRemote;
         nearestThreat = rp;
       }
-      if (rp.speed > 5.4) anyChasing = true;
+      if (dRemote <= 28) {
+        const los = this.collision.hasLineOfSight(
+          rp.x,
+          rp.y + 1.8,
+          rp.z,
+          this.player.x,
+          this.player.y + 1.4,
+          this.player.z
+        );
+        if (
+          isHumanOniChasingSurvivor({
+            oniX: rp.x,
+            oniZ: rp.z,
+            oniModelYaw: rp.yaw,
+            oniSpeed: rp.speed,
+            survX: this.player.x,
+            survZ: this.player.z,
+            hasLineOfSight: los,
+          })
+        ) {
+          rawAnyChasing = true;
+        }
+      }
       if (rp.speed > 0.3) anyMoving = true;
 
       if (isHost) {
@@ -2475,7 +2559,9 @@ export class GameEngine {
             nearestDist = d;
             nearestThreat = c.ai;
           }
-          if (c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE') anyChasing = true;
+          if ((c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE') && c.targetingHuman && d <= 40) {
+            rawAnyChasing = true;
+          }
           if (c.ai.speed > 0.3) anyMoving = true;
           if (c.ai.stunTimer > 0) anyStunned = true;
         }
@@ -2486,11 +2572,31 @@ export class GameEngine {
             nearestDist = d;
             nearestThreat = c;
           }
-          if (c.isChasing) anyChasing = true;
+          if (c.isChasing && c.isTargetingHuman && d <= 40) {
+            rawAnyChasing = true;
+          }
           if (c.speed > 0.3) anyMoving = true;
           if (c.isStunned) anyStunned = true;
         }
       }
+
+      if (rawAnyChasing) {
+        this.onlineChaseGraceTimer = 2.5;
+        anyChasing = true;
+      } else if (this.onlineChaseGraceTimer > 0) {
+        this.onlineChaseGraceTimer = Math.max(0, this.onlineChaseGraceTimer - dt);
+        anyChasing = true;
+      }
+
+      if (!this.wasOnlineChasing && anyChasing) {
+        this.encounters++;
+      } else if (this.wasOnlineChasing && !anyChasing) {
+        this.sightBreaks++;
+        this.sound.playSightBreakCue();
+        this.player.recoverStamina(20);
+        this.ui.showChaseToast('チェイスを振り切った！スタミナ+20回復', 'safe', 2.2);
+      }
+      this.wasOnlineChasing = anyChasing;
     }
 
     this.player.update(dt, nearestDist, !isLocalOni);
@@ -2499,7 +2605,7 @@ export class GameEngine {
     this.prevPlayerX = this.player.x;
     this.prevPlayerZ = this.player.z;
 
-    if (!this.player.hidingSpot && stepDelta > 0.001) {
+    if (!this.player.hidingSpot && !this.player.isCrouching && stepDelta > 0.001) {
       this.playerStepAccum += stepDelta;
       if (this.playerStepAccum >= 0.72) {
         this.playerStepAccum = 0;
@@ -2591,7 +2697,7 @@ export class GameEngine {
     this.stationCtrl.update(dt, (lvl) => this.sound.playTrainRumble(lvl * 0.6));
     this.snow?.update(dt, this.player.x, this.player.y, this.player.z, 1.0);
 
-    const nearbyHide = !isLocalOni && !this.player.hidingSpot ? this.player.getNearestHidingSpot(3.0) : null;
+    const nearbyHide = !isLocalOni && !this.player.hidingSpot ? this.player.getNearestHidingSpot(3.6) : null;
     const location = this.getCachedLocation(dt);
 
     const oniHud: OniHudState | undefined = isLocalOni ? this.buildOnlineOniHudState(isHost) : undefined;
@@ -2623,7 +2729,7 @@ export class GameEngine {
       anyChasing,
       this.player.flashCooldown,
       this.player.adrenalineTimer > 0,
-      false,
+      rawAnyChasing,
       anyStunned,
       oniHud,
       onlineHud
@@ -2824,6 +2930,7 @@ export class GameEngine {
         continue;
       }
 
+      const camDist = Math.hypot(s.x - this.player.x, s.z - this.player.z);
       entry.mesh.update(
         dt,
         s.x,
@@ -2834,7 +2941,8 @@ export class GameEngine {
         s.state === 'HIDE',
         s.flashlightOn,
         this.onlineLocalRole === 'oni' && this.oniPulseActiveTimer > 0 && !s.isHidden(),
-        s.snareTimer > 0
+        s.snareTimer > 0,
+        camDist
       );
     }
 
@@ -2869,11 +2977,13 @@ export class GameEngine {
     for (const c of this.chasers) {
       let bestSnap = humanSnap;
       let bestD = Math.hypot(humanSnap.x - c.ai.x, humanSnap.z - c.ai.z);
+      let bestIsHuman = true;
       for (const e of currentActiveAi) {
         const d = Math.hypot(e.ai.x - c.ai.x, e.ai.z - c.ai.z);
         if (d < bestD) {
           bestD = d;
           bestSnap = e.ai.toPerceptionSnapshot();
+          bestIsHuman = false;
         }
       }
 
@@ -2889,12 +2999,14 @@ export class GameEngine {
       const prevZ = c.ai.z;
       c.ai.update(dt, bestSnap);
       c.ai.caughtTriggered = false;
+      c.targetingHuman = bestIsHuman && (c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE');
+      const camDist = Math.hypot(c.ai.x - this.player.x, c.ai.z - this.player.z);
       c.stepAccum += Math.hypot(c.ai.x - prevX, c.ai.z - prevZ);
       if (c.stepAccum >= 0.92) {
         c.stepAccum = 0;
         this.footprints?.addStep(c.ai.x, c.ai.y, c.ai.z, c.ai.yaw, false, 1.35);
       }
-      if (emitNpcBreath && Math.hypot(c.ai.x - this.player.x, c.ai.z - this.player.z) < 42) {
+      if (emitNpcBreath && camDist < 42) {
         this.breaths?.spawn(c.ai.x, c.ai.y + 2.18, c.ai.z, Math.sin(c.ai.yaw), Math.cos(c.ai.yaw));
       }
       c.mesh.update(
@@ -2908,8 +3020,21 @@ export class GameEngine {
         bestSnap.x,
         bestSnap.z,
         c.ai.stunTimer > 0,
-        c.ai.alertPauseTimer > 0
+        c.ai.alertPauseTimer > 0,
+        camDist
       );
+    }
+
+    // ニアミス判定（人間鬼 vs 人間逃走者 15m以内・12秒CT）
+    const humanDist = Math.hypot(oni.x - survivor.x, oni.z - survivor.z);
+    if (humanDist <= 15 && this.nearMissCooldown <= 0) {
+      this.nearMissCooldown = 12;
+      this.onlineNearMissCount++;
+      this.eventMarkers.push({
+        x: round2((oni.x + survivor.x) * 0.5),
+        z: round2((oni.z + survivor.z) * 0.5),
+        kind: 'near_miss',
+      });
     }
 
     // 軌跡記録（0.8sごと）
@@ -2949,12 +3074,17 @@ export class GameEngine {
       return;
     }
 
-    // 20Hz スナップショット送信
+    // 20Hz スナップショット送信（AI逃走者は通常110m以内のみ送り、5Hzごとに全件同期）
     this.onlineNetSyncAccum += dt;
     if (this.onlineNetSyncAccum >= 0.05) {
       this.onlineNetSyncAccum = 0;
+      this.worldSnapSeq++;
+      const sendFullSurvs = this.worldSnapSeq % 4 === 1;
+      const gx = this.onlineGuestNetState?.x ?? this.player.x;
+      const gz = this.onlineGuestNetState?.z ?? this.player.z;
+
       const survSnaps: AiSurvivorSnap[] = this.survivors
-        .filter((s) => s.ai.isActive())
+        .filter((s) => s.ai.isActive() && (sendFullSurvs || Math.hypot(s.ai.x - gx, s.ai.z - gz) <= 110))
         .map((s) => ({
           id: s.ai.id,
           v: s.ai.id % 8,
@@ -2975,6 +3105,7 @@ export class GameEngine {
         yaw: round2(c.ai.yaw),
         spd: round2(c.ai.speed),
         ch: c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE' ? 1 : 0,
+        th: c.targetingHuman ? 1 : 0,
         st: c.ai.stunTimer > 0 ? 1 : 0,
         al: c.ai.alertPauseTimer > 0 ? 1 : 0,
       }));
@@ -2985,6 +3116,7 @@ export class GameEngine {
         rem: round2(Math.max(0, this.onlineConfig.timeLimitSec - this.elapsedSec)),
         host: this.buildLocalNetState(),
         survs: survSnaps,
+        fullSurvs: sendFullSurvs ? 1 : 0,
         chasers: chaserSnaps,
         oniLv: this.oniLevel,
         oniOrd: this.oniOrder,
@@ -3010,6 +3142,9 @@ export class GameEngine {
     this.onlineMenuOpen = false;
     this.ui.showPause(false, true);
 
+    const winnerIsHost = winner === this.onlineHostRole;
+    const score = this.onlineSession.recordMatchWinner(winnerIsHost);
+
     const payload = {
       t: 'match_end' as const,
       winner,
@@ -3017,6 +3152,9 @@ export class GameEngine {
       elapsedSec: round2(this.elapsedSec),
       infectedCount: this.infectedCount,
       escapedCount: this.escapedCount,
+      nearMissCount: this.onlineNearMissCount,
+      hostWins: score.hostWins,
+      guestWins: score.guestWins,
       hostTrail: this.playerTrail,
       guestTrail: this.onlineGuestTrail,
       chaserTrails: this.chaserTrails,
@@ -3046,6 +3184,9 @@ export class GameEngine {
     elapsedSec: number;
     infectedCount: number;
     escapedCount: number;
+    nearMissCount: number;
+    hostWins: number;
+    guestWins: number;
     hostTrail: TrailPoint[];
     guestTrail: TrailPoint[];
     chaserTrails: TrailPoint[][];
@@ -3070,11 +3211,6 @@ export class GameEngine {
     const remoteTrail = snap.isHost ? data.guestTrail : data.hostTrail;
     const opponentRole: PlayerRole = this.onlineLocalRole === 'oni' ? 'survivor' : 'oni';
 
-    const chaserTrailsForMap =
-      this.onlineLocalRole === 'oni' ? data.chaserTrails : [remoteTrail, ...data.chaserTrails];
-    const survivorTrailsForMap =
-      this.onlineLocalRole === 'oni' ? [remoteTrail, ...data.survivorTrails] : data.survivorTrails;
-
     this.ui.showResult(
       {
         mode: 'online',
@@ -3091,8 +3227,9 @@ export class GameEngine {
         rank: localWon ? 'S' : 'B',
         isNewBest: false,
         playerTrail: localTrail,
-        chaserTrails: chaserTrailsForMap,
-        survivorTrails: survivorTrailsForMap,
+        opponentTrail: remoteTrail,
+        chaserTrails: data.chaserTrails,
+        survivorTrails: [],
         survivorCount: this.activeSurvivorCount,
         infectedCount: data.infectedCount,
         escapedCount: data.escapedCount,
@@ -3107,6 +3244,9 @@ export class GameEngine {
           localName: snap.localName,
           opponentName: this.onlineOpponentName,
           isHost: snap.isHost,
+          nearMissCount: data.nearMissCount,
+          hostWins: data.hostWins,
+          guestWins: data.guestWins,
         },
       },
       this.mapData

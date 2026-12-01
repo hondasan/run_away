@@ -20,6 +20,7 @@ export class ChaserMesh {
   private mixer: THREE.AnimationMixer | null = null;
   private readonly actions = new Map<string, THREE.AnimationAction>();
   private activeActionName = '';
+  private lodAnimAccum = 0;
 
   constructor(skinPbr?: PBRTextureSet, chaserGltf?: GLTF | null) {
     if (chaserGltf) {
@@ -210,12 +211,25 @@ export class ChaserMesh {
     playerX: number,
     playerZ: number,
     isStunned = false,
-    isAlerting = false
+    isAlerting = false,
+    camDist = 0
   ): void {
+    if (camDist > 95) {
+      this.group.visible = false;
+      return;
+    }
+    this.group.visible = true;
     this.group.position.set(x, y, z);
     this.group.rotation.y = yaw;
 
     if (this.mixer) {
+      if (camDist > 45) {
+        this.lodAnimAccum += dt;
+        if (this.lodAnimAccum < 0.066) return;
+      }
+      const animDt = camDist > 45 ? this.lodAnimAccum : dt;
+      this.lodAnimAccum = 0;
+
       const nextClip = isStunned ? 'Stun' : isAlerting ? 'Alert' : isChasing ? 'Chase' : 'Walk';
       const nextAction = this.actions.get(nextClip);
       if (nextAction && this.activeActionName !== nextClip) {
@@ -235,7 +249,7 @@ export class ChaserMesh {
           nextAction.timeScale = 1.0;
         }
       }
-      this.mixer.update(dt);
+      this.mixer.update(animDt);
       return;
     }
 

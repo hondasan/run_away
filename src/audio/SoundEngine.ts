@@ -549,6 +549,29 @@ export class SoundEngine {
     osc.stop(now + 0.62);
   }
 
+  /**
+   * オンライン対戦で鬼が気配パルスを発動した際、逃走者側に鳴る警告ソナー音。
+   */
+  public playPulseWarningForSurvivor(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    [0, 0.22].forEach((offset, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(idx === 0 ? 310 : 240, now + offset);
+      osc.frequency.exponentialRampToValueAtTime(92, now + offset + 0.32);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now + offset);
+      g.gain.linearRampToValueAtTime(0.13, now + offset + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + offset + 0.36);
+      osc.connect(g);
+      g.connect(this.out);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.38);
+    });
+  }
+
   public playInfectionConvert(): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;

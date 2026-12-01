@@ -76,6 +76,9 @@ export interface UiHandlers {
   onTouchMove: (x: number, y: number) => void;
   onTouchLook: (dx: number, dy: number) => void;
   onTouchSprintChange: (active: boolean) => void;
+  onTouchSprintToggle: () => boolean;
+  onTouchAutoSprintChange: (active: boolean) => void;
+  onTouchQuickTurn: () => void;
   onTouchCrouchToggle: () => boolean;
   onTouchFlashlightToggle: () => void;
   onTouchFlashStrobe: () => void;
@@ -121,6 +124,7 @@ export class HudAndScreens {
   private lobbyGuestNameEl!: HTMLElement;
   private lobbyHostRoleEl!: HTMLElement;
   private lobbyGuestRoleEl!: HTMLElement;
+  private lobbyScoreBarEl!: HTMLElement;
   private lobbySettingsEl!: HTMLElement;
   private lobbyTimeRowEl!: HTMLElement;
   private lobbyStartBtn!: HTMLButtonElement;
@@ -189,6 +193,7 @@ export class HudAndScreens {
   private touchOniOrderBtn!: HTMLElement;
   private touchViewBtn!: HTMLElement;
   private touchHideBtn!: HTMLElement;
+  private touchQuickTurnBtn!: HTMLElement;
 
   private baseMapCanvas: HTMLCanvasElement | null = null;
   private mapDataRef: MapData | null = null;
@@ -200,6 +205,7 @@ export class HudAndScreens {
   private flashOverlayAlpha = 0;
   private touchModeEnabled = false;
   private isPlayingActive = false;
+  private touchToggleSprintActive = false;
 
   constructor(root: HTMLElement, handlers: UiHandlers) {
     this.root = root;
@@ -282,16 +288,16 @@ export class HudAndScreens {
 
             <div id="controls-box-escape" class="controls-box">
               <div class="ctrl-item"><kbd>WASD</kbd> 移動 / マウスで視点</div>
-              <div class="ctrl-item"><kbd>Shift</kbd> ダッシュ / <kbd>Ctrl</kbd> しゃがみ</div>
-              <div class="ctrl-item"><kbd>F</kbd> 懐中電灯 / <kbd>E</kbd> 隠れる</div>
+              <div class="ctrl-item"><kbd>Shift</kbd> ダッシュ（設定で切替式可） / <kbd>Ctrl</kbd> しゃがみ</div>
+              <div class="ctrl-item"><kbd>F</kbd> 懐中電灯 / <kbd>E</kbd> 隠れる / <kbd>X</kbd>・中クリック 180°反転</div>
               <div class="ctrl-item"><kbd>Q</kbd> 閃光目くらまし（25秒CT）</div>
               <div class="ctrl-item"><kbd>V</kbd> FPS/TPS / <kbd>M</kbd> 地図切替</div>
-              <div class="ctrl-item"><kbd>iPad</kbd> 左スティック移動・右スワイプ視点</div>
+              <div class="ctrl-item"><kbd>iPad</kbd> 左半分自由スティック（端で自動ダッシュ）・右視点</div>
             </div>
 
             <div id="controls-box-oni" class="controls-box hidden">
               <div class="ctrl-item"><kbd>WASD</kbd> 追跡移動 / <kbd>Shift</kbd> 捕獲ダッシュ</div>
-              <div class="ctrl-item"><kbd>T</kbd> 空間跳躍（55〜80m先 / 35秒CT・着地硬直）</div>
+              <div class="ctrl-item"><kbd>T</kbd> 空間跳躍 / <kbd>X</kbd>・中クリック 180°反転</div>
               <div class="ctrl-item"><kbd>Q</kbd> 気配パルス（物陰の完全隠密は非感知）</div>
               <div class="ctrl-item"><kbd>F</kbd> 呪縛ビーム（Lv.2解放） / 覚醒即感染（Lv.4）</div>
               <div class="ctrl-item"><kbd>G</kbd> 仲間指示（自由包囲／駅封鎖／集結）</div>
@@ -361,6 +367,7 @@ export class HudAndScreens {
               <div id="lobby-guest-role" class="lobby-player-role">逃走者</div>
             </div>
           </div>
+          <div id="lobby-score-bar" class="lobby-score-bar hidden"></div>
 
           <div id="lobby-settings" class="lobby-settings">
             <div class="chaser-count-row">
@@ -458,9 +465,10 @@ export class HudAndScreens {
             <div id="joystick-knob" class="joystick-knob"></div>
           </div>
           <div class="touch-actions">
-            <button id="touch-sprint-btn" class="touch-btn">ダッシュ</button>
+            <button id="touch-sprint-btn" class="touch-btn">ダッシュOFF</button>
             <button id="touch-crouch-btn" class="touch-btn">しゃがみ</button>
             <button id="touch-light-btn" class="touch-btn active">ライト</button>
+            <button id="touch-quickturn-btn" class="touch-btn">180°反転</button>
             <button id="touch-flash-btn" class="touch-btn flash-btn">閃光Q</button>
             <button id="touch-teleport-btn" class="touch-btn oni-warp-btn hidden">空間跳躍T</button>
             <button id="touch-oni-beam-btn" class="touch-btn oni-beam-btn hidden">ビームF</button>
@@ -525,6 +533,13 @@ export class HudAndScreens {
             <div class="qual-btns">
               <button id="set-shake-mild" class="count-btn ${this.settings.cameraShake === 'mild' ? 'active' : ''}">弱（標準）</button>
               <button id="set-shake-off" class="count-btn ${this.settings.cameraShake === 'off' ? 'active' : ''}">OFF（固定）</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <span>ダッシュ操作（PC Shift）</span>
+            <div class="qual-btns">
+              <button id="set-sprint-hold" class="count-btn ${this.settings.sprintMode === 'hold' ? 'active' : ''}">長押し（標準）</button>
+              <button id="set-sprint-toggle" class="count-btn ${this.settings.sprintMode === 'toggle' ? 'active' : ''}">1回押し切替</button>
             </div>
           </div>
           <button id="close-settings-btn" class="primary-btn" style="margin-top: 16px;">閉じる</button>
@@ -604,6 +619,7 @@ export class HudAndScreens {
     this.lobbyGuestNameEl = this.root.querySelector('#lobby-guest-name')!;
     this.lobbyHostRoleEl = this.root.querySelector('#lobby-host-role')!;
     this.lobbyGuestRoleEl = this.root.querySelector('#lobby-guest-role')!;
+    this.lobbyScoreBarEl = this.root.querySelector('#lobby-score-bar')!;
     this.lobbySettingsEl = this.root.querySelector('#lobby-settings')!;
     this.lobbyTimeRowEl = this.root.querySelector('#lobby-time-row')!;
     this.lobbyStartBtn = this.root.querySelector('#lobby-start-btn') as HTMLButtonElement;
@@ -667,6 +683,7 @@ export class HudAndScreens {
     this.touchOniOrderBtn = this.root.querySelector('#touch-oni-order-btn')!;
     this.touchViewBtn = this.root.querySelector('#touch-view-btn')!;
     this.touchHideBtn = this.root.querySelector('#touch-hide-btn')!;
+    this.touchQuickTurnBtn = this.root.querySelector('#touch-quickturn-btn')!;
 
     this.minimapWrapEl.addEventListener('click', () => this.cycleMapMode());
     this.fullmapWrapEl.addEventListener('click', () => this.cycleMapMode());
@@ -891,6 +908,21 @@ export class HudAndScreens {
       emitSettings();
     });
 
+    const sprintHoldBtn = this.root.querySelector('#set-sprint-hold')!;
+    const sprintToggleBtn = this.root.querySelector('#set-sprint-toggle')!;
+    sprintHoldBtn.addEventListener('click', () => {
+      this.settings.sprintMode = 'hold';
+      sprintHoldBtn.classList.add('active');
+      sprintToggleBtn.classList.remove('active');
+      emitSettings();
+    });
+    sprintToggleBtn.addEventListener('click', () => {
+      this.settings.sprintMode = 'toggle';
+      sprintToggleBtn.classList.add('active');
+      sprintHoldBtn.classList.remove('active');
+      emitSettings();
+    });
+
     this.root.querySelector('#open-settings-btn')!.addEventListener('click', () => {
       this.settingsModalEl.classList.remove('hidden');
     });
@@ -1048,6 +1080,13 @@ export class HudAndScreens {
           : 'ランダム';
     this.lobbyHostRoleEl.textContent = roleHostLabel;
     this.lobbyGuestRoleEl.textContent = roleGuestLabel;
+    if (snap.hostWins + snap.guestWins > 0) {
+      this.lobbyScoreBarEl.innerHTML = `ルーム戦績：${hostName} <strong>${snap.hostWins}勝</strong> － <strong>${snap.guestWins}勝</strong> ${guestName}`;
+      this.lobbyScoreBarEl.classList.remove('hidden');
+    } else {
+      this.lobbyScoreBarEl.innerHTML = '';
+      this.lobbyScoreBarEl.classList.add('hidden');
+    }
 
     this.lobbySettingsEl.classList.toggle('readonly', !snap.isHost);
     this.lobbyTimeRowEl.classList.toggle('hidden', snap.config.rule !== 'survival');
@@ -1120,6 +1159,9 @@ export class HudAndScreens {
     this.touchTeleportBtn.classList.toggle('hidden', !isOni);
     this.touchOniBeamBtn.classList.toggle('hidden', !isOni);
     this.touchOniOrderBtn.classList.toggle('hidden', !isOni);
+    this.touchToggleSprintActive = false;
+    this.touchSprintBtn.classList.remove('active');
+    this.touchSprintBtn.textContent = 'ダッシュOFF';
 
     this.introTimeEl.textContent =
       mode === 'online' ? 'ONLINE P2P MATCH ― 札幌市南区 澄川' : '202X年1月 午前 02:14 ― 札幌市南区 澄川';
@@ -1193,10 +1235,27 @@ export class HudAndScreens {
     let lastLookX = 0;
     let lastLookY = 0;
 
+    const STICK_HALF = 74;
     const resetJoystick = () => {
       joystickTouchId = null;
+      this.joystickZoneEl.style.left = '';
+      this.joystickZoneEl.style.top = '';
+      this.joystickZoneEl.style.bottom = '';
+      this.joystickZoneEl.classList.remove('floating', 'auto-sprint');
       this.joystickKnobEl.style.transform = 'translate(0px, 0px)';
       handlers.onTouchMove(0, 0);
+      handlers.onTouchAutoSprintChange(false);
+    };
+
+    const placeJoystickAt = (clientX: number, clientY: number) => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const cx = Math.max(STICK_HALF + 8, Math.min(w * 0.48 - STICK_HALF * 0.4, clientX));
+      const cy = Math.max(STICK_HALF + 60, Math.min(h - STICK_HALF - 12, clientY));
+      this.joystickZoneEl.style.left = `${(cx - STICK_HALF).toFixed(1)}px`;
+      this.joystickZoneEl.style.top = `${(cy - STICK_HALF).toFixed(1)}px`;
+      this.joystickZoneEl.style.bottom = 'auto';
+      this.joystickZoneEl.classList.add('floating');
     };
 
     const updateJoystickFromTouch = (t: Touch) => {
@@ -1211,8 +1270,13 @@ export class HudAndScreens {
         dx = (dx / d) * maxR;
         dy = (dy / d) * maxR;
       }
+      const nx = dx / maxR;
+      const ny = -dy / maxR;
+      const autoSprint = Math.hypot(nx, ny) >= 0.85;
       this.joystickKnobEl.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
-      handlers.onTouchMove(dx / maxR, -dy / maxR);
+      this.joystickZoneEl.classList.toggle('auto-sprint', autoSprint);
+      handlers.onTouchAutoSprintChange(autoSprint);
+      handlers.onTouchMove(nx, ny);
     };
 
     this.joystickZoneEl.addEventListener(
@@ -1229,49 +1293,26 @@ export class HudAndScreens {
       { passive: false }
     );
 
-    this.joystickZoneEl.addEventListener(
-      'touchmove',
-      (e) => {
-        e.preventDefault();
-        for (let i = 0; i < e.changedTouches.length; i++) {
-          const t = e.changedTouches[i];
-          if (t.identifier === joystickTouchId) {
-            updateJoystickFromTouch(t);
-            break;
-          }
-        }
-      },
-      { passive: false }
-    );
-
-    const endJoystick = (e: TouchEvent) => {
-      for (let i = 0; i < e.changedTouches.length; i++) {
-        if (e.changedTouches[i].identifier === joystickTouchId) {
-          resetJoystick();
-          break;
-        }
-      }
-    };
-    this.joystickZoneEl.addEventListener('touchend', endJoystick);
-    this.joystickZoneEl.addEventListener('touchcancel', endJoystick);
-
-    // アクションボタン群
+    // アクションボタン群（ダッシュは1タップ切替トグル）
     this.touchSprintBtn.addEventListener(
       'touchstart',
       (e) => {
         e.preventDefault();
-        this.touchSprintBtn.classList.add('active');
-        handlers.onTouchSprintChange(true);
+        this.touchToggleSprintActive = handlers.onTouchSprintToggle();
+        this.touchSprintBtn.classList.toggle('active', this.touchToggleSprintActive);
+        this.touchSprintBtn.textContent = this.touchToggleSprintActive ? 'ダッシュON' : 'ダッシュOFF';
       },
       { passive: false }
     );
-    const stopSprint = (e: TouchEvent) => {
-      e.preventDefault();
-      this.touchSprintBtn.classList.remove('active');
-      handlers.onTouchSprintChange(false);
-    };
-    this.touchSprintBtn.addEventListener('touchend', stopSprint);
-    this.touchSprintBtn.addEventListener('touchcancel', stopSprint);
+
+    this.touchQuickTurnBtn.addEventListener(
+      'touchstart',
+      (e) => {
+        e.preventDefault();
+        handlers.onTouchQuickTurn();
+      },
+      { passive: false }
+    );
 
     this.touchCrouchBtn.addEventListener(
       'touchstart',
@@ -1347,7 +1388,7 @@ export class HudAndScreens {
       { passive: false }
     );
 
-    // 画面空き領域のドラッグで視点回転（左スティック・ボタンとマルチタッチ両立）
+    // 左半分＝どこでもフローティング移動スティック / 右半分＝空き領域ドラッグで視点回転（マルチタッチ対応）
     window.addEventListener(
       'touchstart',
       (e) => {
@@ -1356,16 +1397,25 @@ export class HudAndScreens {
         const target = e.target as HTMLElement | null;
         if (
           target?.closest(
-            '#joystick-zone, .touch-btn, #minimap-wrap, #fullmap-wrap, #touch-pause-btn, .screen-overlay'
+            '#joystick-zone, .touch-btn, #minimap-wrap, #fullmap-wrap, #touch-pause-btn, #touch-map-btn, .screen-overlay'
           )
         ) {
           return;
         }
-        if (lookTouchId === null && e.changedTouches.length > 0) {
-          const t = e.changedTouches[0];
-          lookTouchId = t.identifier;
-          lastLookX = t.clientX;
-          lastLookY = t.clientY;
+        const halfW = window.innerWidth * 0.5;
+        for (let i = 0; i < e.changedTouches.length; i++) {
+          const t = e.changedTouches[i];
+          if (t.clientX < halfW) {
+            if (joystickTouchId === null) {
+              joystickTouchId = t.identifier;
+              placeJoystickAt(t.clientX, t.clientY);
+              updateJoystickFromTouch(t);
+            }
+          } else if (lookTouchId === null) {
+            lookTouchId = t.identifier;
+            lastLookX = t.clientX;
+            lastLookY = t.clientY;
+          }
         }
       },
       { passive: true }
@@ -1374,32 +1424,36 @@ export class HudAndScreens {
     window.addEventListener(
       'touchmove',
       (e) => {
-        if (!this.isPlayingActive || lookTouchId === null) return;
+        if (!this.isPlayingActive) return;
         for (let i = 0; i < e.changedTouches.length; i++) {
           const t = e.changedTouches[i];
-          if (t.identifier === lookTouchId) {
+          if (t.identifier === joystickTouchId) {
+            updateJoystickFromTouch(t);
+          } else if (t.identifier === lookTouchId) {
             const dx = t.clientX - lastLookX;
             const dy = t.clientY - lastLookY;
             lastLookX = t.clientX;
             lastLookY = t.clientY;
             handlers.onTouchLook(dx, dy);
-            break;
           }
         }
       },
       { passive: true }
     );
 
-    const endLook = (e: TouchEvent) => {
+    const endTouch = (e: TouchEvent) => {
       for (let i = 0; i < e.changedTouches.length; i++) {
-        if (e.changedTouches[i].identifier === lookTouchId) {
+        const id = e.changedTouches[i].identifier;
+        if (id === joystickTouchId) {
+          resetJoystick();
+        }
+        if (id === lookTouchId) {
           lookTouchId = null;
-          break;
         }
       }
     };
-    window.addEventListener('touchend', endLook);
-    window.addEventListener('touchcancel', endLook);
+    window.addEventListener('touchend', endTouch);
+    window.addEventListener('touchcancel', endTouch);
   }
 
   public triggerScreenFlash(): void {
@@ -2074,16 +2128,23 @@ export class HudAndScreens {
 
       const myRoleJa = on.localRole === 'oni' ? '鬼（ハンター）' : '逃走者';
       const opRoleJa = on.opponentRole === 'oni' ? '鬼（ハンター）' : '逃走者';
+      const hostWins = on.hostWins ?? 0;
+      const guestWins = on.guestWins ?? 0;
+      const localWins = on.isHost ? hostWins : guestWins;
+      const opponentWins = on.isHost ? guestWins : hostWins;
+      const nearMissCount = on.nearMissCount ?? 0;
       this.resultStatsEl.innerHTML = `
         <div>ルール：<strong>${ruleText}</strong> ／ 試合時間：<strong>${mins}:${secs}</strong></div>
         <div>あなた：<strong>${on.localName}（${myRoleJa}）</strong> ／ 相手：<strong>${on.opponentName}（${opRoleJa}）</strong></div>
+        <div>ルーム戦績：<strong>${on.localName} ${localWins}勝 － ${opponentWins}勝 ${on.opponentName}</strong> ／ ニアミス：<strong>${nearMissCount}回</strong></div>
         <div>AI感染数：<strong>${result.infectedCount ?? 0}人</strong> ／ AI駅脱出：<strong>${result.escapedCount ?? 0}人</strong> ／ 移動距離：<strong>${Math.round(result.distanceMeters)}m</strong></div>
         <div>スタート地点：<strong>札幌市${result.startAddress}</strong></div>
       `;
       this.resultLegendEl.innerHTML = `
         <span style="color: #38bdf8;">■ あなた</span> ／
-        <span style="color: #f87171;">■ 鬼・仲間鬼</span> ／
-        <span style="color: #fbbf24;">■ 逃走者</span> ／
+        <span style="color: #f472b6;">■ 相手(${opRoleJa})</span> ／
+        <span style="color: #f87171;">■ 仲間AI鬼</span> ／
+        <span style="color: #facc15;">⚡ ニアミス</span> ／
         <span style="color: #34d399;">● 澄川駅</span>
       `;
       this.resultAchEl.innerHTML = '';
@@ -2208,8 +2269,8 @@ export class HudAndScreens {
     ctx.font = 'bold 12px sans-serif';
     ctx.fillText('澄川5条エリア', s5x - 36, s5y);
 
-    // 逃走者AIの軌跡（鬼モード）
-    if (result.survivorTrails) {
+    // 逃走者AIの軌跡（ソロ鬼モードのみ。オンライン答え合わせでは雑音を減らすため非表示）
+    if (!result.online && result.survivorTrails) {
       ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
       ctx.lineWidth = 1.5;
       for (const trail of result.survivorTrails) {
@@ -2238,6 +2299,25 @@ export class HudAndScreens {
       ctx.stroke();
     }
 
+    // 対戦相手プレイヤーの軌跡（オンライン答え合わせ用・ピンク太線）
+    if (result.opponentTrail && result.opponentTrail.length >= 2) {
+      ctx.strokeStyle = '#f472b6';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      result.opponentTrail.forEach((pt, idx) => {
+        const [px, py] = toPx(pt.x, pt.z);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+
+      const [ox, oy] = toPx(result.opponentTrail[0].x, result.opponentTrail[0].z);
+      ctx.fillStyle = '#f472b6';
+      ctx.beginPath();
+      ctx.arc(ox, oy, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     // プレイヤー軌跡
     if (result.playerTrail.length >= 2) {
       ctx.strokeStyle = '#38bdf8';
@@ -2257,12 +2337,20 @@ export class HudAndScreens {
       ctx.fill();
     }
 
-    // 捕獲(×) / 脱出(★) イベントマーカー
+    // 捕獲(✕) / 脱出(★) / ニアミス(⚡) イベントマーカー
     for (const ev of result.eventMarkers ?? []) {
       const [ex, ey] = toPx(ev.x, ev.z);
       ctx.font = 'bold 12px sans-serif';
-      ctx.fillStyle = ev.kind === 'infect' ? '#f87171' : '#fde047';
-      ctx.fillText(ev.kind === 'infect' ? '✕' : '★', ex - 5, ey + 4);
+      if (ev.kind === 'near_miss') {
+        ctx.fillStyle = '#facc15';
+        ctx.fillText('⚡', ex - 6, ey + 4);
+      } else if (ev.kind === 'infect') {
+        ctx.fillStyle = '#f87171';
+        ctx.fillText('✕', ex - 5, ey + 4);
+      } else {
+        ctx.fillStyle = '#fde047';
+        ctx.fillText('★', ex - 5, ey + 4);
+      }
     }
 
     const goal = mapData.getGoalPosition();

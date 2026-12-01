@@ -5,7 +5,10 @@ export type RoleAssignment = 'host_oni' | 'host_survivor' | 'random';
 export type OniOrderMode = 'hunt' | 'defend_station' | 'regroup';
 
 export const SURVIVAL_TIME_OPTIONS = [60, 120, 180, 300, 420, 600] as const;
-export const ONLINE_AI_SURVIVOR_OPTIONS = [0, 2, 4, 5, 6, 8] as const;
+export const ONLINE_AI_SURVIVOR_OPTIONS = [0, 4, 8, 12, 20, 30] as const;
+export const MAX_ONLINE_ALLY_CHASERS = 12;
+export const ONLINE_PULSE_COOLDOWN_SEC = 28;
+export const ONLINE_PULSE_DURATION_SEC = 5.0;
 
 export interface OnlineRoomConfig {
   rule: OnlineRule;
@@ -19,7 +22,7 @@ export const DEFAULT_ONLINE_CONFIG: OnlineRoomConfig = {
   rule: 'station',
   timeLimitSec: 180,
   area: 'random',
-  aiSurvivorCount: 5,
+  aiSurvivorCount: 8,
   roleAssignment: 'host_oni',
 };
 
@@ -61,6 +64,7 @@ export interface AiChaserSnap {
   ch: 0 | 1;
   st: 0 | 1;
   al: 0 | 1;
+  th: 0 | 1;
 }
 
 export interface SpawnTransform {
@@ -91,6 +95,8 @@ export type SkillFxMessage = {
     | 'snare'
     | 'infect_ai'
     | 'escape_ai'
+    | 'pulse_alert'
+    | 'flash_hit_reward'
     | 'toast';
   ox?: number;
   oy?: number;
@@ -109,7 +115,7 @@ export type SkillFxMessage = {
 export type OnlineMessage =
   | { t: 'hello'; name: string; isHost: boolean }
   | { t: 'room_full' }
-  | { t: 'room_state'; hostName: string; guestName: string; config: OnlineRoomConfig }
+  | { t: 'room_state'; hostName: string; guestName: string; config: OnlineRoomConfig; hostWins: number; guestWins: number }
   | {
       t: 'start_match';
       hostRole: PlayerRole;
@@ -127,6 +133,7 @@ export type OnlineMessage =
       rem: number;
       host: PlayerNetState;
       survs: AiSurvivorSnap[];
+      fullSurvs: 0 | 1;
       chasers: AiChaserSnap[];
       oniLv: number;
       oniOrd: OniOrderMode;
@@ -150,6 +157,9 @@ export type OnlineMessage =
       elapsedSec: number;
       infectedCount: number;
       escapedCount: number;
+      nearMissCount: number;
+      hostWins: number;
+      guestWins: number;
       hostTrail: TrailPoint[];
       guestTrail: TrailPoint[];
       chaserTrails: TrailPoint[][];

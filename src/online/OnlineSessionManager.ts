@@ -2,6 +2,8 @@ import type { PlayerRole } from '../player/PlayerController';
 import type { OnlineRule, OnlineWinReason } from '../types/map';
 import {
   DEFAULT_ONLINE_CONFIG,
+  ONLINE_PULSE_COOLDOWN_SEC,
+  ONLINE_PULSE_DURATION_SEC,
   generateRoomCode,
   normalizeRoomCode,
   sanitizeNickname,
@@ -23,6 +25,8 @@ export interface OnlineSessionSnapshot {
   pingMs: number | null;
   config: OnlineRoomConfig;
   errorMessage: string;
+  hostWins: number;
+  guestWins: number;
 }
 
 export interface OnlineSessionCallbacks {
@@ -86,6 +90,48 @@ export function computeOniBeamHumanSnareSec(oniLevel: number): number {
   return oniLevel >= 4 ? 4.0 : 3.5;
 }
 
+/**
+ * オンライン対戦の気配パルス [Q] パラメータ（CT28秒・持続5秒）。
+ */
+export function getOnlinePulseParams(): { cooldownSec: number; durationSec: number } {
+  return {
+    cooldownSec: ONLINE_PULSE_COOLDOWN_SEC,
+    durationSec: ONLINE_PULSE_DURATION_SEC,
+  };
+}
+
+/**
+ * 人間鬼プレイヤーが本当に逃走者プレイヤーを視認追跡・至近急接近しているかを判定する。
+ * 遠距離での鬼のダッシュや他AIへの追跡でチェイスBGMが誤発動するのを防ぐ。
+ */
+export function isHumanOniChasingSurvivor(params: {
+  oniX: number;
+  oniZ: number;
+  oniModelYaw: number;
+  oniSpeed: number;
+  survX: number;
+  survZ: number;
+  hasLineOfSight: boolean;
+}): boolean {
+  const dx = params.survX - params.oniX;
+  const dz = params.survZ - params.oniZ;
+  const dist = Math.hypot(dx, dz);
+  if (dist > 28) return false;
+  if (dist < 0.01) return true;
+
+  const fx = Math.sin(params.oniModelYaw);
+  const fz = Math.cos(params.oniModelYaw);
+  const dot = (dx * fx + dz * fz) / dist;
+
+  if (params.hasLineOfSight && dot >= 0.2) {
+    return true;
+  }
+  if (dist <= 16 && params.oniSpeed > 2.0 && dot >= 0.35) {
+    return true;
+  }
+  return false;
+}
+
 export class OnlineSessionManager {
   private readonly transportFactory: () => P2PTransport;
   private readonly callbacks: OnlineSessionCallbacks;
@@ -100,6 +146,8 @@ export class OnlineSessionManager {
   private pingMs: number | null = null;
   private config: OnlineRoomConfig = { ...DEFAULT_ONLINE_CONFIG };
   private errorMessage = '';
+  private hostWins = 0;
+  private guestWins = 0;
 
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -121,6 +169,8 @@ export class OnlineSessionManager {
       pingMs: this.pingMs,
       config: { ...this.config },
       errorMessage: this.errorMessage,
+      hostWins: this.hostWins,
+      guestWins: this.guestWins,
     };
   }
 
@@ -134,6 +184,8 @@ export class OnlineSessionManager {
     this.peerConnected = false;
     this.pingMs = null;
     this.errorMessage = '';
+    this.hostWins = 0;
+    this.guestWins = 0;
     this.status = 'lobby';
 
     await this.setupTransport(this.roomCode);
@@ -158,6 +210,8 @@ export class OnlineSessionManager {
     this.peerConnected = false;
     this.pingMs = null;
     this.errorMessage = '';
+    this.hostWins = 0;
+    this.guestWins = 0;
     this.status = 'connecting';
     this.emitSnapshot();
 
@@ -193,6 +247,18 @@ export class OnlineSessionManager {
     this.transport?.send(msg);
   }
 
+  public recordMatchWinner(winnerIsHost: boolean): { hostWins: number; guestWins: number } {
+    if (this.isHost) {
+      if (winnerIsHost) this.hostWins += 1;
+      else this.guestWins += 1;
+      if (this.peerConnected) {
+        this.broadcastRoomState();
+      }
+      this.emitSnapshot();
+    }
+    return { hostWins: this.hostWins, guestWins: this.guestWins };
+  }
+
   public leaveRoom(): void {
     this.cleanupSession();
     this.status = 'idle';
@@ -201,6 +267,8 @@ export class OnlineSessionManager {
     this.peerConnected = false;
     this.pingMs = null;
     this.errorMessage = '';
+    this.hostWins = 0;
+    this.guestWins = 0;
     this.emitSnapshot();
   }
 
@@ -285,6 +353,8 @@ export class OnlineSessionManager {
       }
       this.remoteName = sanitizeNickname(msg.hostName);
       this.config = { ...msg.config };
+      this.hostWins = msg.hostWins ?? 0;
+      this.guestWins = msg.guestWins ?? 0;
       this.peerConnected = true;
       if (this.status === 'connecting') {
         this.status = 'lobby';
@@ -298,6 +368,8 @@ export class OnlineSessionManager {
       this.status = 'playing';
       this.emitSnapshot();
     } else if (msg.t === 'match_end' && !this.isHost) {
+      this.hostWins = msg.hostWins ?? this.hostWins;
+      this.guestWins = msg.guestWins ?? this.guestWins;
       this.status = 'result';
       this.emitSnapshot();
     } else if (msg.t === 'return_lobby' && !this.isHost) {
@@ -315,6 +387,8 @@ export class OnlineSessionManager {
       hostName: this.localName,
       guestName: this.remoteName || '参加待機中',
       config: { ...this.config },
+      hostWins: this.hostWins,
+      guestWins: this.guestWins,
     });
   }
 
