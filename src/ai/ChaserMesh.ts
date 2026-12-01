@@ -21,6 +21,7 @@ export class ChaserMesh {
   private readonly actions = new Map<string, THREE.AnimationAction>();
   private activeActionName = '';
   private lodAnimAccum = 0;
+  private crouchScale = 1.0;
 
   constructor(skinPbr?: PBRTextureSet, chaserGltf?: GLTF | null) {
     if (chaserGltf) {
@@ -212,7 +213,8 @@ export class ChaserMesh {
     playerZ: number,
     isStunned = false,
     isAlerting = false,
-    camDist = 0
+    camDist = 0,
+    isCrouching = false
   ): void {
     if (camDist > 95) {
       this.group.visible = false;
@@ -221,6 +223,9 @@ export class ChaserMesh {
     this.group.visible = true;
     this.group.position.set(x, y, z);
     this.group.rotation.y = yaw;
+    const targetScaleY = isCrouching ? 0.68 : 1.0;
+    this.crouchScale += (targetScaleY - this.crouchScale) * Math.min(1, dt * 16);
+    this.group.scale.y = this.crouchScale;
 
     if (this.mixer) {
       if (camDist > 45) {

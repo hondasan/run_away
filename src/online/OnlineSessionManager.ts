@@ -132,6 +132,40 @@ export function isHumanOniChasingSurvivor(params: {
   return false;
 }
 
+/**
+ * 捕獲後のあおりタイム用カメラ位置＆注視点を鬼正面から計算する。
+ */
+export function computeOniFrontTauntCamera(params: {
+  oniX: number;
+  oniY: number;
+  oniZ: number;
+  oniModelYaw: number;
+  desiredDist?: number;
+  safeDist?: number;
+  groundAtCam?: number;
+}): {
+  camX: number;
+  camY: number;
+  camZ: number;
+  lookX: number;
+  lookY: number;
+  lookZ: number;
+} {
+  const fx = Math.sin(params.oniModelYaw);
+  const fz = Math.cos(params.oniModelYaw);
+  const desired = params.desiredDist ?? 2.8;
+  const dist = Math.max(0.95, Math.min(desired, params.safeDist ?? desired));
+  const minGround = (params.groundAtCam ?? params.oniY) + 0.65;
+  return {
+    camX: params.oniX + fx * dist,
+    camY: Math.max(minGround, params.oniY + 1.65),
+    camZ: params.oniZ + fz * dist,
+    lookX: params.oniX,
+    lookY: params.oniY + 1.48,
+    lookZ: params.oniZ,
+  };
+}
+
 export class OnlineSessionManager {
   private readonly transportFactory: () => P2PTransport;
   private readonly callbacks: OnlineSessionCallbacks;

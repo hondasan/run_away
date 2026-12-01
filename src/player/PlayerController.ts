@@ -103,6 +103,7 @@ export class PlayerController {
   private sprintMode: SprintMode = 'hold';
   private pcSprintToggled = false;
   private quickTurnRemaining = 0;
+  private oniTauntCrouchEnabled = false;
 
   constructor(
     camera: THREE.PerspectiveCamera,
@@ -446,8 +447,18 @@ export class PlayerController {
     this.touchCrouchActive = false;
     this.pcSprintToggled = false;
     this.quickTurnRemaining = 0;
+    this.oniTauntCrouchEnabled = false;
     this.keys.clear();
     this.syncVisuals(999, false, 0.016);
+  }
+
+  public setOniTauntMode(enabled: boolean): void {
+    this.oniTauntCrouchEnabled = enabled;
+    if (!enabled && this.role === 'oni') {
+      this.isCrouching = false;
+      this.touchCrouchActive = false;
+      this.oniGroup.scale.y = 1.0;
+    }
   }
 
   public setPointerLocked(locked: boolean): void {
@@ -691,7 +702,7 @@ export class PlayerController {
     }
 
     const crouchPressed =
-      this.role === 'survivor' &&
+      (this.role === 'survivor' || this.oniTauntCrouchEnabled) &&
       (this.keys.has('ControlLeft') ||
         this.keys.has('ControlRight') ||
         this.keys.has('KeyC') ||
@@ -816,7 +827,14 @@ export class PlayerController {
       this.playerGroup.visible = false;
       this.oniGroup.visible = false;
       this.tpsRimLight.intensity = 0;
-      const eyeH = this.role === 'oni' ? 2.18 : this.isCrouching ? 1.02 : 1.65;
+      const eyeH =
+        this.role === 'oni'
+          ? this.isCrouching
+            ? 1.42
+            : 2.18
+          : this.isCrouching
+            ? 1.02
+            : 1.65;
       const bobAmp = this.cameraShakeEnabled ? (this.isSprinting ? 0.026 : 0.015) : 0;
       const bobY = this.speed > 0.5 ? Math.sin(this.bobPhase * 2) * bobAmp : 0;
       const shakeDecay =
@@ -846,6 +864,7 @@ export class PlayerController {
       if (isOni) {
         this.oniGroup.position.set(this.x, this.y, this.z);
         this.oniGroup.rotation.y = this.yaw;
+        this.oniGroup.scale.y = this.isCrouching ? 0.68 : 1.0;
         if (this.oniMixer) {
           const nextClip = this.oniStunTimer > 0 ? 'Stun' : this.isSprinting && this.speed > 0.4 ? 'Chase' : 'Walk';
           const nextAction = this.oniActions.get(nextClip);

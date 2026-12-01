@@ -57,6 +57,7 @@ export interface OnlineHudState {
   opponentName: string;
   pingMs: number | null;
   snareTimer: number;
+  survivorsRemaining: number;
 }
 
 export interface UiHandlers {
@@ -1202,6 +1203,13 @@ export class HudAndScreens {
     this.bannerTimer = 4.6;
   }
 
+  public setOniTauntUi(active: boolean): void {
+    this.touchCrouchBtn.classList.toggle('hidden', !active && this.activeIsOni);
+    if (!active) {
+      this.touchCrouchBtn.classList.remove('active');
+    }
+  }
+
   public showPause(visible: boolean, isOnline = false): void {
     this.isPlayingActive = isOnline ? true : !visible;
     this.pauseScreen.classList.toggle('hidden', !visible);
@@ -1529,7 +1537,11 @@ export class HudAndScreens {
         const urgent = remCeil <= 30 ? 'urgent' : '';
         timerHtml = `<span class="online-timer-tag ${urgent}">残り ${rm}:${rs}</span>`;
       }
-      const nextBar = `${timerHtml}<span>${roleLabel}</span><span>vs ${onlineState.opponentName} (${pingTxt})</span>`;
+      const aliveHtml =
+        onlineState.localRole === 'survivor'
+          ? `<span class="online-alive-tag">残り生存 ${onlineState.survivorsRemaining}人</span>`
+          : '';
+      const nextBar = `${timerHtml}${aliveHtml}<span>${roleLabel}</span><span>vs ${onlineState.opponentName} (${pingTxt})</span>`;
       if (this.onlineMatchBarEl.innerHTML !== nextBar) {
         this.onlineMatchBarEl.innerHTML = nextBar;
       }
@@ -1662,6 +1674,7 @@ export class HudAndScreens {
 
       if (this.touchModeEnabled) {
         this.touchViewBtn.textContent = `視点${viewMode.toUpperCase()}`;
+        this.touchCrouchBtn.classList.toggle('active', isCrouching);
         const pulseReady = oniState.pulseCooldown <= 0.2;
         this.touchFlashBtn.classList.toggle('ready', pulseReady);
         this.touchFlashBtn.classList.toggle('cooldown', !pulseReady);

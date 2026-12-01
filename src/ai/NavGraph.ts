@@ -109,6 +109,88 @@ export class NavGraph {
     return [];
   }
 
+  /**
+   * 危険座標（鬼の位置）の半径内を通るエッジにペナルティを課す安全回避 A* 経路探索。
+   */
+  public findSafePath(
+    startId: number,
+    goalId: number,
+    hazards: { x: number; z: number }[],
+    dangerRadius = 52,
+    dangerWeight = 135
+  ): number[] {
+    if (hazards.length === 0) {
+      return this.findPath(startId, goalId);
+    }
+    if (startId === goalId) return [startId];
+    if (startId < 0 || startId >= this.nodes.length || goalId < 0 || goalId >= this.nodes.length) {
+      return [];
+    }
+
+    const nCount = this.nodes.length;
+    const goal = this.nodes[goalId];
+    const gScore = new Float64Array(nCount).fill(Infinity);
+    const parent = new Int32Array(nCount).fill(-1);
+    const closed = new Uint8Array(nCount);
+
+    const heap = new MinHeap();
+    gScore[startId] = 0;
+    heap.push(startId, Math.hypot(this.nodes[startId].x - goal.x, this.nodes[startId].z - goal.z));
+
+    const dangerRadiusSq = dangerRadius * dangerRadius;
+
+    while (!heap.isEmpty()) {
+      const current = heap.pop();
+      if (current === goalId) {
+        const path: number[] = [];
+        let cur = goalId;
+        while (cur !== -1) {
+          path.push(cur);
+          cur = parent[cur];
+        }
+        path.reverse();
+        return path;
+      }
+      if (closed[current]) continue;
+      closed[current] = 1;
+
+      const curNode = this.nodes[current];
+      const curG = gScore[current];
+
+      for (const nbId of curNode.neighbors) {
+        if (closed[nbId]) continue;
+        const nb = this.nodes[nbId];
+        const step = Math.hypot(nb.x - curNode.x, nb.z - curNode.z);
+        const midX = (curNode.x + nb.x) * 0.5;
+        const midZ = (curNode.z + nb.z) * 0.5;
+
+        let dangerPenalty = 0;
+        for (const h of hazards) {
+          const dEndSq = (nb.x - h.x) * (nb.x - h.x) + (nb.z - h.z) * (nb.z - h.z);
+          if (dEndSq < dangerRadiusSq) {
+            const ratio = 1 - Math.sqrt(dEndSq) / dangerRadius;
+            dangerPenalty += ratio * ratio * dangerWeight;
+          }
+          const dMidSq = (midX - h.x) * (midX - h.x) + (midZ - h.z) * (midZ - h.z);
+          if (dMidSq < dangerRadiusSq) {
+            const ratioMid = 1 - Math.sqrt(dMidSq) / dangerRadius;
+            dangerPenalty += ratioMid * ratioMid * dangerWeight * 0.85;
+          }
+        }
+
+        const tentativeG = curG + step + dangerPenalty;
+        if (tentativeG < gScore[nbId]) {
+          gScore[nbId] = tentativeG;
+          parent[nbId] = current;
+          const hDist = Math.hypot(nb.x - goal.x, nb.z - goal.z);
+          heap.push(nbId, tentativeG + hDist);
+        }
+      }
+    }
+
+    return [];
+  }
+
   public isReachable(startId: number, goalId: number): boolean {
     return this.findPath(startId, goalId).length > 0;
   }

@@ -1330,6 +1330,14 @@ body.touch-mode .stamina-wrap {
   color: #6ee7b7;
 }
 
+.online-alive-tag {
+  color: #7dd3fc;
+  background: rgba(14, 116, 144, 0.35);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 999px;
+  padding: 1px 8px;
+}
+
 .online-timer-tag {
   color: #fde047;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;

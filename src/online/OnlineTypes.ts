@@ -143,6 +143,7 @@ export type OnlineMessage =
       beamCd: number;
       inf: number;
       esc: number;
+      alive: number;
       gStun: number;
       gSnare: number;
       gWarp: number;

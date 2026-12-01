@@ -5,7 +5,7 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-import { ChaserAI, type PlayerPerceptionSnapshot } from '../ai/ChaserAI';
+import { ChaserAI, type ChaserTacticalHint, type PlayerPerceptionSnapshot } from '../ai/ChaserAI';
 import { ChaserMesh } from '../ai/ChaserMesh';
 import { NavGraph } from '../ai/NavGraph';
 import { SurvivorAI } from '../ai/SurvivorAI';
@@ -20,6 +20,7 @@ import { PlayerController, type PlayerRole } from '../player/PlayerController';
 import {
   OnlineSessionManager,
   computeOniBeamHumanSnareSec,
+  computeOniFrontTauntCamera,
   evaluateOnlineMatchOutcome,
   getOnlinePulseParams,
   isHumanOniChasingSurvivor,
@@ -126,7 +127,14 @@ export class GameEngine {
   private activeChaserCount = 1;
   private activeSurvivorCount = 5;
   private settings: GameSettings = loadGameSettings();
-  private chasers: { id: number; ai: ChaserAI; mesh: ChaserMesh; stepAccum: number; targetingHuman: boolean }[] = [];
+  private chasers: {
+    id: number;
+    ai: ChaserAI;
+    mesh: ChaserMesh;
+    stepAccum: number;
+    targetingHuman: boolean;
+    stickyHuman: boolean;
+  }[] = [];
   private nextChaserId = 1;
   private survivors: { ai: SurvivorAI; mesh: SurvivorMesh; stepAccum: number }[] = [];
   private chaserGltfAsset: GLTF | null = null;
@@ -150,12 +158,15 @@ export class GameEngine {
   private onlineGuestSnarePending = 0;
   private onlineGuestWarpPending = 0;
   private onlineMatchEnded = false;
-  private onlineJumpscarePos: { x: number; y: number; z: number; yaw: number } | null = null;
   private onlineChaseGraceTimer = 0;
   private wasOnlineChasing = false;
   private onlineNearMissCount = 0;
   private nearMissCooldown = 0;
   private worldSnapSeq = 0;
+  private onlineAliveCount = 1;
+  private onlineHumanSurvPrevPos: { x: number; z: number } | null = null;
+  private onlineHumanSurvVel = { vx: 0, vz: 0 };
+  private aiSurvPrevPos = new Map<number, { x: number; z: number }>();
   private pendingOnlineResult: {
     winner: 'oni' | 'survivor';
     reason: OnlineWinReason;
@@ -558,7 +569,7 @@ export class GameEngine {
         const ai = new ChaserAI(en.x, en.z, this.mapData, this.navGraph, this.collision, cfg);
         const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
         this.scene.add(mesh.group);
-        this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0, targetingHuman: false });
+        this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0, targetingHuman: false, stickyHuman: false });
       }
       this.playerTrail = [{ x: spawnNode.x, z: spawnNode.z }];
       this.chaserTrails = this.chasers.map((c) => [{ x: c.ai.x, z: c.ai.z }]);
@@ -670,6 +681,8 @@ export class GameEngine {
     this.breaths?.clear();
     for (const l of this.survivorLightPool) l.intensity = 0;
     this.sound.updateProximity(0.016, false, 999, 0, false);
+    this.player?.setOniTauntMode(false);
+    this.ui.setOniTauntUi(false);
   }
 
   private returnToTitle(): void {
@@ -1153,10 +1166,10 @@ export class GameEngine {
         visionRange: 30,
         hearingRunRange: 32,
       };
-      const ai = new ChaserAI(s.x, s.z, this.mapData, this.navGraph, this.collision, oniCfg);
+      const ai = new ChaserAI(s.x, s.z, this.mapData, this.navGraph, this.collision, oniCfg, this.mode === 'online');
       const mesh = new ChaserMesh(skinPbr, this.chaserGltfAsset);
       this.scene.add(mesh.group);
-      this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0, targetingHuman: false });
+      this.chasers.push({ id: this.nextChaserId++, ai, mesh, stepAccum: 0, targetingHuman: false, stickyHuman: false });
       this.chaserTrails.push([{ x: s.x, z: s.z }]);
     }
     this.sound.playInfectionConvert();
@@ -1659,20 +1672,135 @@ export class GameEngine {
     }
   }
 
+  private enterOnlineTauntPhase(payload: {
+    winner: 'oni' | 'survivor';
+    reason: OnlineWinReason;
+    elapsedSec: number;
+    infectedCount: number;
+    escapedCount: number;
+    nearMissCount: number;
+    hostWins: number;
+    guestWins: number;
+    hostTrail: TrailPoint[];
+    guestTrail: TrailPoint[];
+    chaserTrails: TrailPoint[][];
+    survivorTrails: TrailPoint[][];
+    eventMarkers: GameEventMarker[];
+  }): void {
+    this.pendingOnlineResult = payload;
+    this.phase = 'jumpscare';
+    this.jumpscareTimer = 2.5;
+    this.onlineNetSyncAccum = 0;
+
+    if (this.onlineLocalRole === 'oni') {
+      this.player.setOniTauntMode(true);
+      this.ui.setOniTauntUi(true);
+      this.ui.showChaseToast('捕獲成功！2.5秒間あおりタイム！（移動・回転・屈伸OK）', 'flash', 2.5);
+    } else {
+      this.sound.playJumpscare();
+      this.ui.showChaseToast('捕まった！鬼にあおられている…', 'danger', 2.5);
+      if (document.pointerLockElement) document.exitPointerLock();
+    }
+  }
+
   private updateJumpscare(dt: number): void {
     this.jumpscareTimer -= dt;
-    if (this.mode === 'online' && this.onlineJumpscarePos) {
-      const c = this.onlineJumpscarePos;
-      const fx = Math.sin(c.yaw);
-      const fz = Math.cos(c.yaw);
-      const shakeX = (Math.random() - 0.5) * 0.14;
-      const shakeY = (Math.random() - 0.5) * 0.14;
-      this.camera.position.set(c.x + fx * 1.15 + shakeX, c.y + 2.4 + shakeY, c.z + fz * 1.15);
-      this.camera.lookAt(c.x, c.y + 2.44, c.z);
+    if (this.mode === 'online' && this.pendingOnlineResult) {
+      const isHost = this.onlineSession.getSnapshot().isHost;
+      if (this.onlineLocalRole === 'oni') {
+        this.player.update(dt, 999, false);
+        this.remoteInterp.update(dt, this.player.x, this.player.z, false, true, false, null, null, this.mapData, []);
+        this.onlineNetSyncAccum += dt;
+        if (this.onlineNetSyncAccum >= 0.05) {
+          this.onlineNetSyncAccum = 0;
+          if (isHost) {
+            this.onlineSession.send({
+              t: 'world_snap',
+              el: round2(this.elapsedSec),
+              rem: round2(Math.max(0, this.onlineConfig.timeLimitSec - this.elapsedSec)),
+              host: this.buildLocalNetState(),
+              survs: [],
+              fullSurvs: 0,
+              chasers: [],
+              oniLv: this.oniLevel,
+              oniOrd: this.oniOrder,
+              pulseRem: 0,
+              tpCd: round2(this.oniTeleportCooldown),
+              pulseCd: round2(this.oniPulseCooldown),
+              beamCd: round2(this.oniBeamCooldown),
+              inf: this.infectedCount,
+              esc: this.escapedCount,
+              alive: this.onlineAliveCount,
+              gStun: 0,
+              gSnare: 0,
+              gWarp: 0,
+            });
+          } else {
+            this.onlineSession.send({ t: 'guest_state', p: this.buildLocalNetState() });
+          }
+        }
+      } else {
+        this.sound.updateProximity(dt, false, 999, 0, false);
+        this.remoteInterp.update(dt, this.player.x, this.player.z, false, false, false, null, null, this.mapData, []);
+        const rp = this.remoteInterp.getRemotePosition();
+        const fx = Math.sin(rp.yaw);
+        const fz = Math.cos(rp.yaw);
+        const hitDist = this.collision.raycastDistance(rp.x, rp.y + 1.65, rp.z, fx, 0, fz, 2.8);
+        const safeDist = Math.max(0.95, hitDist - 0.3);
+        const estCamX = rp.x + fx * safeDist;
+        const estCamZ = rp.z + fz * safeDist;
+        const camSpec = computeOniFrontTauntCamera({
+          oniX: rp.x,
+          oniY: rp.y,
+          oniZ: rp.z,
+          oniModelYaw: rp.yaw,
+          desiredDist: 2.8,
+          safeDist,
+          groundAtCam: this.mapData.getElevation(estCamX, estCamZ),
+        });
+        this.camera.position.set(camSpec.camX, camSpec.camY, camSpec.camZ);
+        this.camera.lookAt(camSpec.lookX, camSpec.lookY, camSpec.lookZ);
+      }
+
+      const loc = this.getCachedLocation(dt);
+      const isLocalOni = this.onlineLocalRole === 'oni';
+      this.ui.updateHud(
+        dt,
+        this.player.x,
+        this.player.z,
+        this.player.yaw,
+        loc,
+        this.player.stamina,
+        this.player.viewMode,
+        this.player.flashlightOn,
+        this.player.isCrouching,
+        null,
+        null,
+        999,
+        false,
+        this.player.flashCooldown,
+        false,
+        false,
+        false,
+        isLocalOni ? this.buildOnlineOniHudState(isHost) : undefined,
+        {
+          rule: this.onlineConfig.rule,
+          remainingSec:
+            this.onlineConfig.rule === 'survival' ? Math.max(0, this.onlineConfig.timeLimitSec - this.elapsedSec) : 0,
+          timeLimitSec: this.onlineConfig.timeLimitSec,
+          localRole: this.onlineLocalRole,
+          opponentName: this.onlineOpponentName,
+          pingMs: this.onlineSession.getSnapshot().pingMs,
+          snareTimer: 0,
+          survivorsRemaining: this.onlineAliveCount,
+        }
+      );
+
       if (this.jumpscareTimer <= 0 && this.pendingOnlineResult) {
         const res = this.pendingOnlineResult;
         this.pendingOnlineResult = null;
-        this.onlineJumpscarePos = null;
+        this.player.setOniTauntMode(false);
+        this.ui.setOniTauntUi(false);
         this.presentOnlineResult(res);
       }
       return;
@@ -1867,7 +1995,7 @@ export class GameEngine {
 
     this.prepareOnlineMatchCommon(cfg, hostRole, survivorVariant, hostSpawn, guestSpawn, startAddrHost);
 
-    // ホストのみ AI 逃走者を生成（最大30人対応＆人数に応じて探索頻度をスケーリング）
+    // ホストのみ AI 逃走者を生成（最大30人対応＆人数に応じて探索頻度をスケーリング・オンライン最善AI有効）
     this.activeSurvivorCount = Math.max(0, Math.min(30, cfg.aiSurvivorCount));
     const repathScale = this.activeSurvivorCount >= 16 ? 1.55 : this.activeSurvivorCount >= 10 ? 1.25 : 1.0;
     for (let i = 0; i < this.activeSurvivorCount; i++) {
@@ -1880,7 +2008,11 @@ export class GameEngine {
         this.navGraph,
         this.collision,
         this.propsCtrl.hidingSpots,
-        repathScale
+        undefined,
+        undefined,
+        undefined,
+        repathScale,
+        true
       );
       const mesh = new SurvivorMesh(i, this.playerGltfAsset);
       this.scene.add(mesh.group);
@@ -1925,7 +2057,6 @@ export class GameEngine {
     this.onlineGuestStunPending = 0;
     this.onlineGuestSnarePending = 0;
     this.onlineGuestWarpPending = 0;
-    this.onlineJumpscarePos = null;
     this.pendingOnlineResult = null;
     this.cachedLocation = null;
     this.locationCacheTimer = 0;
@@ -1980,6 +2111,10 @@ export class GameEngine {
     this.infectedCount = 0;
     this.escapedCount = 0;
     this.activeSurvivorCount = cfg.aiSurvivorCount;
+    this.onlineAliveCount = 1 + cfg.aiSurvivorCount;
+    this.onlineHumanSurvPrevPos = null;
+    this.onlineHumanSurvVel = { vx: 0, vz: 0 };
+    this.aiSurvPrevPos.clear();
     this.onlineChaseGraceTimer = 0;
     this.wasOnlineChasing = false;
     this.onlineNearMissCount = 0;
@@ -2023,13 +2158,13 @@ export class GameEngine {
       return;
     }
 
-    if (msg.t === 'guest_state' && isHost && this.phase === 'playing') {
+    if (msg.t === 'guest_state' && isHost && (this.phase === 'playing' || this.phase === 'jumpscare')) {
       this.onlineGuestNetState = msg.p;
       this.remoteInterp.pushRemotePlayerState(msg.p);
       return;
     }
 
-    if (msg.t === 'world_snap' && !isHost && this.phase === 'playing') {
+    if (msg.t === 'world_snap' && !isHost && (this.phase === 'playing' || this.phase === 'jumpscare')) {
       this.elapsedSec = msg.el;
       this.oniLevel = msg.oniLv;
       this.oniOrder = msg.oniOrd;
@@ -2039,16 +2174,21 @@ export class GameEngine {
       this.oniBeamCooldown = msg.beamCd;
       this.infectedCount = msg.inf;
       this.escapedCount = msg.esc;
+      this.onlineAliveCount = msg.alive ?? (1 + this.remoteInterp.getActiveAiSurvivorCount());
 
-      if (this.onlineLocalRole === 'oni') {
-        this.player.setOniSpeedMultiplier(Math.min(1.18, 1 + (this.oniLevel - 1) * 0.045));
+      if (this.phase === 'playing') {
+        if (this.onlineLocalRole === 'oni') {
+          this.player.setOniSpeedMultiplier(Math.min(1.18, 1 + (this.oniLevel - 1) * 0.045));
+        }
+        if (msg.gStun > 0) this.player.applyStun(msg.gStun);
+        if (msg.gSnare > 0) this.player.applySnare(msg.gSnare);
+        if (msg.gWarp > 0) this.player.applyWarpLock(msg.gWarp);
       }
-      if (msg.gStun > 0) this.player.applyStun(msg.gStun);
-      if (msg.gSnare > 0) this.player.applySnare(msg.gSnare);
-      if (msg.gWarp > 0) this.player.applyWarpLock(msg.gWarp);
 
       this.remoteInterp.pushRemotePlayerState(msg.host);
-      this.remoteInterp.pushAiSnapshots(msg.survs, msg.chasers, msg.fullSurvs !== 0);
+      if (this.phase === 'playing') {
+        this.remoteInterp.pushAiSnapshots(msg.survs, msg.chasers, msg.fullSurvs !== 0);
+      }
       return;
     }
 
@@ -2068,14 +2208,8 @@ export class GameEngine {
       this.onlineMenuOpen = false;
       this.ui.showPause(false, true);
 
-      if (msg.winner === 'oni' && this.onlineLocalRole === 'survivor') {
-        const remote = this.remoteInterp.getRemotePosition();
-        this.onlineJumpscarePos = { x: remote.x, y: remote.y, z: remote.z, yaw: remote.yaw };
-        this.pendingOnlineResult = msg;
-        this.phase = 'jumpscare';
-        this.jumpscareTimer = 0.85;
-        this.sound.playJumpscare();
-        if (document.pointerLockElement) document.exitPointerLock();
+      if (msg.winner === 'oni') {
+        this.enterOnlineTauntPhase(msg);
       } else {
         this.presentOnlineResult(msg);
       }
@@ -2711,6 +2845,7 @@ export class GameEngine {
       opponentName: this.onlineOpponentName,
       pingMs: this.onlineSession.getSnapshot().pingMs,
       snareTimer: this.player.snareTimer,
+      survivorsRemaining: this.onlineAliveCount,
     };
 
     this.ui.updateHud(
@@ -2974,18 +3109,104 @@ export class GameEngine {
     };
 
     const currentActiveAi = this.survivors.filter((e) => e.ai.isActive());
-    for (const c of this.chasers) {
-      let bestSnap = humanSnap;
-      let bestD = Math.hypot(humanSnap.x - c.ai.x, humanSnap.z - c.ai.z);
-      let bestIsHuman = true;
-      for (const e of currentActiveAi) {
-        const d = Math.hypot(e.ai.x - c.ai.x, e.ai.z - c.ai.z);
-        if (d < bestD) {
-          bestD = d;
-          bestSnap = e.ai.toPerceptionSnapshot();
-          bestIsHuman = false;
+    this.onlineAliveCount = 1 + currentActiveAi.length;
+
+    if (this.onlineHumanSurvPrevPos && dt > 0.001) {
+      const hvx = (survivor.x - this.onlineHumanSurvPrevPos.x) / dt;
+      const hvz = (survivor.z - this.onlineHumanSurvPrevPos.z) / dt;
+      if (Math.hypot(hvx, hvz) < 15) {
+        this.onlineHumanSurvVel.vx = hvx;
+        this.onlineHumanSurvVel.vz = hvz;
+      }
+    }
+    this.onlineHumanSurvPrevPos = { x: survivor.x, z: survivor.z };
+
+    interface AiTargetCandidate {
+      key: number;
+      isHuman: boolean;
+      snap: PlayerPerceptionSnapshot;
+      vx: number;
+      vz: number;
+      maxAssign: number;
+      assigned: number;
+    }
+
+    const candidates: AiTargetCandidate[] = [
+      {
+        key: -1,
+        isHuman: true,
+        snap: humanSnap,
+        vx: this.onlineHumanSurvVel.vx,
+        vz: this.onlineHumanSurvVel.vz,
+        maxAssign: 3,
+        assigned: 0,
+      },
+    ];
+    for (const e of currentActiveAi) {
+      const prev = this.aiSurvPrevPos.get(e.ai.id);
+      let avx = Math.sin(e.ai.yaw) * e.ai.speed;
+      let avz = Math.cos(e.ai.yaw) * e.ai.speed;
+      if (prev && dt > 0.001) {
+        const vx = (e.ai.x - prev.x) / dt;
+        const vz = (e.ai.z - prev.z) / dt;
+        if (Math.hypot(vx, vz) < 15) {
+          avx = vx;
+          avz = vz;
         }
       }
+      this.aiSurvPrevPos.set(e.ai.id, { x: e.ai.x, z: e.ai.z });
+      candidates.push({
+        key: e.ai.id,
+        isHuman: false,
+        snap: e.ai.toPerceptionSnapshot(),
+        vx: avx,
+        vz: avz,
+        maxAssign: 2,
+        assigned: 0,
+      });
+    }
+
+    const assignedTarget = new Map<number, AiTargetCandidate>();
+    const humanCandidate = candidates[0];
+    for (const c of this.chasers) {
+      if (
+        c.stickyHuman &&
+        (c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE') &&
+        !humanSnap.hidingSpot &&
+        humanCandidate.assigned < humanCandidate.maxAssign
+      ) {
+        humanCandidate.assigned++;
+        assignedTarget.set(c.id, humanCandidate);
+      }
+    }
+    for (const c of this.chasers) {
+      if (assignedTarget.has(c.id)) continue;
+      let chosen: AiTargetCandidate | null = null;
+      let bestOpenDist = Infinity;
+      let fallback: AiTargetCandidate = humanCandidate;
+      let bestAnyDist = Infinity;
+      for (const cand of candidates) {
+        const d = Math.hypot(cand.snap.x - c.ai.x, cand.snap.z - c.ai.z);
+        if (d < bestAnyDist) {
+          bestAnyDist = d;
+          fallback = cand;
+        }
+        if (cand.assigned < cand.maxAssign && d < bestOpenDist) {
+          bestOpenDist = d;
+          chosen = cand;
+        }
+      }
+      const target = chosen ?? fallback;
+      target.assigned++;
+      assignedTarget.set(c.id, target);
+    }
+
+    const roleRankByTarget = new Map<number, number>();
+    for (const c of this.chasers) {
+      const target = assignedTarget.get(c.id) ?? humanCandidate;
+      const usedRank = roleRankByTarget.get(target.key) ?? 0;
+      roleRankByTarget.set(target.key, usedRank + 1);
+      const role: 'direct' | 'flank' = usedRank === 0 ? 'direct' : 'flank';
 
       if (applyOrderSteering && c.ai.state !== 'CHASE' && c.ai.state !== 'BREACH_HIDE') {
         if (this.oniOrder === 'defend_station') {
@@ -2997,9 +3218,17 @@ export class GameEngine {
 
       const prevX = c.ai.x;
       const prevZ = c.ai.z;
-      c.ai.update(dt, bestSnap);
+      const tactical: ChaserTacticalHint = {
+        targetVx: target.vx,
+        targetVz: target.vz,
+        role,
+        goalPos: allowStationEscape ? goal : null,
+        stickyHuman: target.isHuman,
+      };
+      c.ai.update(dt, target.snap, tactical);
       c.ai.caughtTriggered = false;
-      c.targetingHuman = bestIsHuman && (c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE');
+      c.stickyHuman = target.isHuman && (c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE');
+      c.targetingHuman = c.stickyHuman;
       const camDist = Math.hypot(c.ai.x - this.player.x, c.ai.z - this.player.z);
       c.stepAccum += Math.hypot(c.ai.x - prevX, c.ai.z - prevZ);
       if (c.stepAccum >= 0.92) {
@@ -3017,8 +3246,8 @@ export class GameEngine {
         c.ai.yaw,
         c.ai.speed,
         c.ai.state === 'CHASE' || c.ai.state === 'BREACH_HIDE',
-        bestSnap.x,
-        bestSnap.z,
+        target.snap.x,
+        target.snap.z,
         c.ai.stunTimer > 0,
         c.ai.alertPauseTimer > 0,
         camDist
@@ -3126,6 +3355,7 @@ export class GameEngine {
         beamCd: round2(this.oniBeamCooldown),
         inf: this.infectedCount,
         esc: this.escapedCount,
+        alive: this.onlineAliveCount,
         gStun: round2(this.onlineGuestStunPending),
         gSnare: round2(this.onlineGuestSnarePending),
         gWarp: round2(this.onlineGuestWarpPending),
@@ -3165,14 +3395,8 @@ export class GameEngine {
     this.onlineSession.setPhase('result');
     this.onlineSession.send(payload);
 
-    if (winner === 'oni' && this.onlineLocalRole === 'survivor') {
-      const remote = this.remoteInterp.getRemotePosition();
-      this.onlineJumpscarePos = { x: remote.x, y: remote.y, z: remote.z, yaw: remote.yaw };
-      this.pendingOnlineResult = payload;
-      this.phase = 'jumpscare';
-      this.jumpscareTimer = 0.85;
-      this.sound.playJumpscare();
-      if (document.pointerLockElement) document.exitPointerLock();
+    if (winner === 'oni') {
+      this.enterOnlineTauntPhase(payload);
     } else {
       this.presentOnlineResult(payload);
     }
@@ -3195,6 +3419,8 @@ export class GameEngine {
   }): void {
     this.phase = 'result';
     this.onlineMenuOpen = false;
+    this.player?.setOniTauntMode(false);
+    this.ui.setOniTauntUi(false);
     this.ui.showPause(false, true);
     if (document.pointerLockElement) {
       document.exitPointerLock();

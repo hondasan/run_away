@@ -45,6 +45,7 @@ export class SurvivorAI {
   private readonly flashMaxCd: number;
   private readonly goalNodeId: number;
   private readonly repathScale: number;
+  private readonly smartMode: boolean;
 
   private path: number[] = [];
   private pathIndex = 0;
@@ -68,10 +69,12 @@ export class SurvivorAI {
     walkSpeed = 3.65,
     sprintSpeed = 6.15,
     roleOverride?: SurvivorRole,
-    repathScale = 1.0
+    repathScale = 1.0,
+    smartMode = false
   ) {
     this.id = id;
     this.repathScale = Math.max(1.0, repathScale);
+    this.smartMode = smartMode;
     this.role = roleOverride ?? ROLE_CYCLE[id % ROLE_CYCLE.length];
     this.x = spawnX;
     this.z = spawnZ;
@@ -205,16 +208,27 @@ export class SurvivorAI {
       return;
     }
 
-    // 3. 至近距離の鬼に対して閃光反撃
-    if (minOniDist < 8.8 && this.flashCharges > 0 && this.flashCooldown <= 0 && this.snareTimer <= 0) {
-      this.flashCharges -= 1;
-      this.flashCooldown = this.flashMaxCd;
-      this.justFlashedOni = true;
+    // 3. 至近距離の鬼に対して閃光反撃（最善AI時は壁越し無駄撃ちせず視線通る時のみ）
+    if (this.flashCharges > 0 && this.flashCooldown <= 0 && this.snareTimer <= 0 && nearestOni) {
+      const canFlash = this.smartMode
+        ? minOniDist < 10.5 &&
+          this.collision.hasLineOfSight(this.x, this.y + 1.35, this.z, nearestOni.x, nearestOni.y + 2.0, nearestOni.z)
+        : minOniDist < 8.8;
+      if (canFlash) {
+        this.flashCharges -= 1;
+        this.flashCooldown = this.flashMaxCd;
+        this.justFlashedOni = true;
+      }
     }
 
     // 4. 鬼接近・ワープ警戒時の本気潜伏／回避判定
     const hideSenseDist = this.role === 'stealth' ? 36 : this.warpAlertTimer > 0 ? 40 : 25;
-    if (minOniDist < hideSenseDist && nearestOni && this.snareTimer <= 0 && this.hideCooldown <= 0) {
+    const losToOni =
+      this.smartMode && nearestOni && minOniDist < 32
+        ? this.collision.hasLineOfSight(this.x, this.y + 1.35, this.z, nearestOni.x, nearestOni.y + 2.0, nearestOni.z)
+        : false;
+    const seenCloseByOni = this.smartMode && losToOni && minOniDist < 24;
+    if (minOniDist < hideSenseDist && nearestOni && this.snareTimer <= 0 && this.hideCooldown <= 0 && !seenCloseByOni) {
       if (!this.seekSpot) {
         const wantHide =
           this.role === 'stealth' ||
@@ -244,7 +258,7 @@ export class SurvivorAI {
         this.stamina = Math.max(0, this.stamina - 13 * dt);
         return;
       }
-    } else if (this.seekSpot && (minOniDist >= hideSenseDist + 6 || this.snareTimer > 0)) {
+    } else if (this.seekSpot && (minOniDist >= hideSenseDist + 6 || this.snareTimer > 0 || seenCloseByOni)) {
       this.seekSpot = null;
     }
 
@@ -277,10 +291,24 @@ export class SurvivorAI {
       }
       if (this.repathTimer <= 0) {
         this.repathTimer = 1.45 * this.repathScale;
-        this.repathEvade(nearestOni, goalPos);
+        this.repathEvade(onis, goalPos, allowStationEscape);
+      }
+    } else if (this.smartMode && allowStationEscape && distGoal < 55 && this.stamina > 8 && this.snareTimer <= 0) {
+      // 駅直前ラストスパート
+      targetSpeed = this.sprintSpeed;
+      this.stamina = Math.max(0, this.stamina - 15 * drainMul * dt);
+      if (distGoal <= 28) {
+        const approachTarget = this.computeStationApproachPoint(goalPos);
+        this.moveDirect(dt, approachTarget.x, approachTarget.z, targetSpeed);
+        return;
+      }
+      if (this.repathTimer <= 0) {
+        this.repathTimer = 2.4 * this.repathScale;
+        this.repathToStation(onis);
       }
     } else {
-      const jog = this.stamina > 30;
+      const jogThreshold = this.smartMode && minOniDist > 48 ? 25 : 30;
+      const jog = this.stamina > jogThreshold;
       const jogMul = this.role === 'sprinter' ? 1.24 : 1.18;
       targetSpeed = jog ? this.walkSpeed * jogMul : this.walkSpeed;
       this.stamina = Math.min(100, this.stamina + 13 * dt);
@@ -296,9 +324,9 @@ export class SurvivorAI {
       if (this.repathTimer <= 0 || (!allowStationEscape && this.pathIndex >= this.path.length)) {
         this.repathTimer = (allowStationEscape ? 3.2 : 4.2) * this.repathScale;
         if (allowStationEscape) {
-          this.repathToStation();
+          this.repathToStation(onis);
         } else {
-          this.repathWander(nearestOni);
+          this.repathWander(onis);
         }
       }
     }
@@ -324,11 +352,11 @@ export class SurvivorAI {
       this.stuckTimer = 0;
       if (moved < 0.45 && this.snareTimer <= 0) {
         if (this.state === 'EVADE' && nearestOni) {
-          this.repathEvade(nearestOni, goalPos);
+          this.repathEvade(onis, goalPos, allowStationEscape);
         } else if (allowStationEscape) {
-          this.repathToStation();
+          this.repathToStation(onis);
         } else {
-          this.repathWander(nearestOni);
+          this.repathWander(onis);
         }
       }
     }
@@ -367,13 +395,17 @@ export class SurvivorAI {
     return best;
   }
 
-  private repathToStation(): void {
+  private repathToStation(onis?: OniAgentPos[]): void {
     const startId = this.navGraph.findNearestNode(this.x, this.z);
-    this.path = this.navGraph.findPath(startId, this.goalNodeId);
+    if (this.smartMode && onis && onis.length > 0 && this.nearestOniDist < 65) {
+      this.path = this.navGraph.findSafePath(startId, this.goalNodeId, onis);
+    } else {
+      this.path = this.navGraph.findPath(startId, this.goalNodeId);
+    }
     this.pathIndex = this.path.length > 1 ? 1 : 0;
   }
 
-  private repathWander(nearestOni: OniAgentPos | null): void {
+  private repathWander(onis: OniAgentPos[]): void {
     const nodes = this.navGraph.nodes;
     if (nodes.length === 0) return;
     let bestId = -1;
@@ -382,8 +414,16 @@ export class SurvivorAI {
       const n = nodes[Math.floor(Math.random() * nodes.length)];
       const dSelf = Math.hypot(n.x - this.x, n.z - this.z);
       if (dSelf < 80 || dSelf > 360) continue;
-      const dOni = nearestOni ? Math.hypot(n.x - nearestOni.x, n.z - nearestOni.z) : 120;
-      const score = dOni * 1.1 + Math.random() * 45;
+      let minOniNodeDist = 120;
+      if (onis.length > 0) {
+        minOniNodeDist = Infinity;
+        for (const o of onis) {
+          const d = Math.hypot(n.x - o.x, n.z - o.z);
+          if (d < minOniNodeDist) minOniNodeDist = d;
+        }
+      }
+      const exitBonus = this.smartMode ? Math.min(4, n.neighbors.length) * 8 : 0;
+      const score = minOniNodeDist * 1.15 + exitBonus + Math.random() * 40;
       if (score > bestScore) {
         bestScore = score;
         bestId = n.id;
@@ -393,21 +433,34 @@ export class SurvivorAI {
       bestId = nodes[Math.floor(Math.random() * nodes.length)].id;
     }
     const startId = this.navGraph.findNearestNode(this.x, this.z);
-    this.path = this.navGraph.findPath(startId, bestId);
+    if (this.smartMode && onis.length > 0 && this.nearestOniDist < 65) {
+      this.path = this.navGraph.findSafePath(startId, bestId, onis);
+    } else {
+      this.path = this.navGraph.findPath(startId, bestId);
+    }
     this.pathIndex = this.path.length > 1 ? 1 : 0;
   }
 
-  private repathEvade(oni: OniAgentPos, goalPos: { x: number; z: number }): void {
+  private repathEvade(onis: OniAgentPos[], goalPos: { x: number; z: number }, allowStationEscape = true): void {
     let bestNode = -1;
     let bestScore = -Infinity;
-    for (let i = 0; i < this.navGraph.nodes.length; i += 3) {
+    const stepStride = this.smartMode ? 2 : 3;
+    for (let i = 0; i < this.navGraph.nodes.length; i += stepStride) {
       const n = this.navGraph.nodes[i];
       const dSelf = Math.hypot(n.x - this.x, n.z - this.z);
-      if (dSelf < 35 || dSelf > 95) continue;
-      const dOni = Math.hypot(n.x - oni.x, n.z - oni.z);
+      if (dSelf < 32 || dSelf > 98) continue;
+      let minOniNodeDist = 140;
+      if (onis.length > 0) {
+        minOniNodeDist = Infinity;
+        for (const o of onis) {
+          const d = Math.hypot(n.x - o.x, n.z - o.z);
+          if (d < minOniNodeDist) minOniNodeDist = d;
+        }
+      }
       const dGoal = Math.hypot(n.x - goalPos.x, n.z - goalPos.z);
-      const stationWeight = this.role === 'sprinter' ? 0.65 : 0.4;
-      const score = dOni * 1.4 - dGoal * stationWeight;
+      const stationWeight = allowStationEscape ? (this.role === 'sprinter' ? 0.65 : 0.45) : 0;
+      const exitBonus = this.smartMode ? Math.min(4, n.neighbors.length) * 6 : 0;
+      const score = minOniNodeDist * 1.45 - dGoal * stationWeight + exitBonus;
       if (score > bestScore) {
         bestScore = score;
         bestNode = n.id;
@@ -415,7 +468,11 @@ export class SurvivorAI {
     }
     if (bestNode >= 0) {
       const startId = this.navGraph.findNearestNode(this.x, this.z);
-      this.path = this.navGraph.findPath(startId, bestNode);
+      if (this.smartMode && onis.length > 0) {
+        this.path = this.navGraph.findSafePath(startId, bestNode, onis, 45, 110);
+      } else {
+        this.path = this.navGraph.findPath(startId, bestNode);
+      }
       this.pathIndex = this.path.length > 1 ? 1 : 0;
     }
   }

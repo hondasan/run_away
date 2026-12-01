@@ -15,6 +15,14 @@ export interface PlayerPerceptionSnapshot {
   hidingSpot: HidingSpotData | null;
 }
 
+export interface ChaserTacticalHint {
+  targetVx?: number;
+  targetVz?: number;
+  role?: 'direct' | 'flank';
+  goalPos?: { x: number; z: number } | null;
+  stickyHuman?: boolean;
+}
+
 export class ChaserAI {
   public x: number;
   public y: number;
@@ -34,6 +42,7 @@ export class ChaserAI {
   private readonly navGraph: NavGraph;
   private readonly collision: CollisionSystem;
   private readonly settings: DifficultySettings;
+  private readonly smartMode: boolean;
 
   private path: number[] = [];
   private pathIndex = 0;
@@ -43,6 +52,11 @@ export class ChaserAI {
   private investigateWaitTimer = 0;
   private timeSinceSeenPlayer = 999;
   private chaseDuration = 0;
+  private stuckTimer = 0;
+  private lastCheckX: number;
+  private lastCheckZ: number;
+  private lastTargetVelX = 0;
+  private lastTargetVelZ = 0;
 
   constructor(
     spawnX: number,
@@ -50,15 +64,19 @@ export class ChaserAI {
     mapData: MapData,
     navGraph: NavGraph,
     collision: CollisionSystem,
-    settings: DifficultySettings
+    settings: DifficultySettings,
+    smartMode = false
   ) {
     this.x = spawnX;
     this.z = spawnZ;
+    this.lastCheckX = spawnX;
+    this.lastCheckZ = spawnZ;
     this.y = mapData.getElevation(spawnX, spawnZ);
     this.mapData = mapData;
     this.navGraph = navGraph;
     this.collision = collision;
     this.settings = settings;
+    this.smartMode = smartMode;
     this.repathTimer = Math.random() * 0.45;
     this.pickRandomPatrolTarget();
   }
@@ -134,10 +152,15 @@ export class ChaserAI {
     this.pathIndex = 0;
   }
 
-  public update(dt: number, player: PlayerPerceptionSnapshot): void {
+  public update(dt: number, player: PlayerPerceptionSnapshot, tactical?: ChaserTacticalHint): void {
     this.justSpotted = false;
     this.justLostSight = false;
     if (this.caughtTriggered) return;
+
+    if (this.smartMode && tactical?.targetVx !== undefined && tactical?.targetVz !== undefined) {
+      this.lastTargetVelX = tactical.targetVx;
+      this.lastTargetVelZ = tactical.targetVz;
+    }
 
     if (this.stunTimer > 0) {
       this.stunTimer = Math.max(0, this.stunTimer - dt);
@@ -172,9 +195,8 @@ export class ChaserAI {
       }
       // 隠れてバレていない場合：追跡中なら捜索に落ち、徘徊中ならそのまま通り過ぎる
       if (this.state === 'CHASE') {
-        this.state = 'INVESTIGATE';
-        this.investigatePos = this.lastSeenPos ? { ...this.lastSeenPos } : { x: this.x, z: this.z };
-        this.investigateWaitTimer = 3.2;
+        const base = this.lastSeenPos ?? { x: this.x, z: this.z };
+        this.enterInvestigate(base.x, base.z, 3.2);
         this.justLostSight = true;
       }
     } else {
@@ -194,6 +216,14 @@ export class ChaserAI {
           this.chaseDuration = 0;
         }
         this.state = 'CHASE';
+        if (this.smartMode && tactical?.targetVx === undefined && this.lastSeenPos && dt > 0.001) {
+          const dvx = (player.x - this.lastSeenPos.x) / Math.max(dt, 0.05);
+          const dvz = (player.z - this.lastSeenPos.z) / Math.max(dt, 0.05);
+          if (Math.hypot(dvx, dvz) < 12) {
+            this.lastTargetVelX = dvx;
+            this.lastTargetVelZ = dvz;
+          }
+        }
         this.lastSeenPos = { x: player.x, z: player.z };
         this.investigatePos = { x: player.x, z: player.z };
         this.timeSinceSeenPlayer = 0;
@@ -220,12 +250,11 @@ export class ChaserAI {
           this.lastSeenPos = { x: player.x, z: player.z };
         }
 
-        const loseSightSec = player.flashlightOn ? 2.8 : 1.8;
+        const baseLoseSight = player.flashlightOn ? 2.8 : 1.8;
+        const loseSightSec = this.smartMode && tactical?.stickyHuman ? baseLoseSight + 1.6 : baseLoseSight;
         if (this.state === 'CHASE' && this.timeSinceSeenPlayer > loseSightSec) {
-          this.state = 'INVESTIGATE';
-          this.investigatePos = this.lastSeenPos ? { ...this.lastSeenPos } : { x: this.x, z: this.z };
-          this.investigateWaitTimer = 3.2;
-          this.repathTimer = 0;
+          const base = this.lastSeenPos ?? { x: this.x, z: this.z };
+          this.enterInvestigate(base.x, base.z, 3.2);
           this.justLostSight = true;
         }
       }
@@ -244,20 +273,25 @@ export class ChaserAI {
       const chaseSpeed = this.settings.chaserChaseSpeed * fatigueMul;
 
       this.repathTimer -= dt;
-      if (this.hasDirectSight && dist < 24) {
+      if (this.hasDirectSight && dist < (this.smartMode ? 16 : 24)) {
         this.moveDirect(dt, player.x, player.z, chaseSpeed);
+      } else if (this.smartMode && this.hasDirectSight) {
+        const aim = this.computeInterceptPoint(player.x, player.z, dist, tactical);
+        this.moveTowardsPoint(dt, aim.x, aim.z, chaseSpeed);
       } else {
         const target = this.lastSeenPos ?? { x: this.x, z: this.z };
+        const aim =
+          this.smartMode && tactical?.role === 'flank'
+            ? this.computeInterceptPoint(target.x, target.z, dist, tactical)
+            : target;
         const distToLast = Math.hypot(target.x - this.x, target.z - this.z);
         if (distToLast < 2.0) {
-          this.state = 'INVESTIGATE';
-          this.investigatePos = { ...target };
-          this.investigateWaitTimer = 3.2;
+          this.enterInvestigate(target.x, target.z, 3.2);
           this.chaseDuration = 0;
           this.justLostSight = true;
           this.speed = 0;
         } else {
-          this.moveTowardsPoint(dt, target.x, target.z, chaseSpeed);
+          this.moveTowardsPoint(dt, aim.x, aim.z, chaseSpeed);
         }
       }
     } else if (this.state === 'INVESTIGATE' && this.investigatePos) {
@@ -270,7 +304,7 @@ export class ChaserAI {
         if (this.investigateWaitTimer <= 0) {
           this.state = 'PATROL';
           this.investigatePos = null;
-          this.pickRandomPatrolTarget();
+          this.pickRandomPatrolTarget(tactical?.goalPos);
         }
       } else {
         this.moveTowardsPoint(dt, this.investigatePos.x, this.investigatePos.z, this.settings.chaserWalkSpeed * 1.35);
@@ -279,10 +313,78 @@ export class ChaserAI {
       // PATROL
       this.chaseDuration = 0;
       if (this.path.length === 0 || this.pathIndex >= this.path.length) {
-        this.pickRandomPatrolTarget();
+        this.pickRandomPatrolTarget(tactical?.goalPos);
       }
       this.followPath(dt, this.settings.chaserWalkSpeed);
     }
+
+    // オンライン最善AI用スタック検知＆回避
+    if (this.smartMode && !(this.state === 'INVESTIGATE' && this.speed === 0)) {
+      this.stuckTimer += dt;
+      if (this.stuckTimer >= 1.4) {
+        const moved = Math.hypot(this.x - this.lastCheckX, this.z - this.lastCheckZ);
+        this.lastCheckX = this.x;
+        this.lastCheckZ = this.z;
+        this.stuckTimer = 0;
+        if (moved < 0.45) {
+          this.repathTimer = 0;
+          this.path = [];
+          if (this.state === 'PATROL') {
+            this.pickRandomPatrolTarget(tactical?.goalPos);
+          }
+        }
+      }
+    }
+  }
+
+  private enterInvestigate(baseX: number, baseZ: number, waitSec: number): void {
+    this.state = 'INVESTIGATE';
+    this.investigateWaitTimer = waitSec;
+    this.repathTimer = 0;
+    if (this.smartMode) {
+      const vMag = Math.hypot(this.lastTargetVelX, this.lastTargetVelZ);
+      if (vMag > 0.6 && this.navGraph.nodes.length > 0) {
+        const projX = baseX + (this.lastTargetVelX / vMag) * 14;
+        const projZ = baseZ + (this.lastTargetVelZ / vMag) * 14;
+        const n = this.navGraph.nodes[this.navGraph.findNearestNode(projX, projZ)];
+        this.investigatePos = { x: n.x, z: n.z };
+        return;
+      }
+    }
+    this.investigatePos = { x: baseX, z: baseZ };
+  }
+
+  private computeInterceptPoint(
+    baseX: number,
+    baseZ: number,
+    dist: number,
+    tactical?: ChaserTacticalHint
+  ): { x: number; z: number } {
+    const isFlank = tactical?.role === 'flank' && dist > 8;
+    const vMag = Math.hypot(this.lastTargetVelX, this.lastTargetVelZ);
+    const leadSec = isFlank ? 2.2 : dist > 10 ? 0.7 : 0;
+    const maxLead = isFlank ? 22 : 8;
+    let tx = baseX;
+    let tz = baseZ;
+    if (vMag > 0.35 && leadSec > 0) {
+      const lead = Math.min(maxLead, vMag * leadSec);
+      tx += (this.lastTargetVelX / vMag) * lead;
+      tz += (this.lastTargetVelZ / vMag) * lead;
+    }
+    if (isFlank && tactical?.goalPos) {
+      const gx = tactical.goalPos.x - baseX;
+      const gz = tactical.goalPos.z - baseZ;
+      const gd = Math.hypot(gx, gz);
+      if (gd > 8) {
+        tx += (gx / gd) * 8;
+        tz += (gz / gd) * 8;
+      }
+    }
+    if (this.navGraph.nodes.length > 0) {
+      const n = this.navGraph.nodes[this.navGraph.findNearestNode(tx, tz)];
+      return { x: n.x, z: n.z };
+    }
+    return { x: tx, z: tz };
   }
 
   private canSeePlayer(player: PlayerPerceptionSnapshot, dist: number): boolean {
@@ -304,10 +406,20 @@ export class ChaserAI {
     return this.collision.hasLineOfSight(this.x, this.y + 2.2, this.z, player.x, player.y + 1.35, player.z);
   }
 
-  private pickRandomPatrolTarget(): void {
+  private pickRandomPatrolTarget(goalPos?: { x: number; z: number } | null): void {
     if (this.navGraph.nodes.length === 0) return;
     const startId = this.navGraph.findNearestNode(this.x, this.z);
-    const target = this.navGraph.nodes[Math.floor(Math.random() * this.navGraph.nodes.length)];
+    let pool = this.navGraph.nodes;
+    if (this.smartMode && goalPos && Math.random() < 0.45) {
+      const stationRing = this.navGraph.nodes.filter((n) => {
+        const d = Math.hypot(n.x - goalPos.x, n.z - goalPos.z);
+        return d >= 25 && d <= 220;
+      });
+      if (stationRing.length > 0) {
+        pool = stationRing;
+      }
+    }
+    const target = pool[Math.floor(Math.random() * pool.length)];
     this.path = this.navGraph.findPath(startId, target.id);
     this.pathIndex = 0;
   }

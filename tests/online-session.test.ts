@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ChaserAI } from '../src/ai/ChaserAI';
 import { NavGraph } from '../src/ai/NavGraph';
 import { SurvivorAI } from '../src/ai/SurvivorAI';
 import {
   OnlineSessionManager,
   computeOniBeamHumanSnareSec,
+  computeOniFrontTauntCamera,
   evaluateOnlineMatchOutcome,
   getOnlinePulseParams,
   isHumanOniChasingSurvivor,
@@ -20,7 +22,7 @@ import {
 import { createMockTransportPair } from '../src/online/P2PTransport';
 import { CollisionSystem } from '../src/physics/CollisionSystem';
 import { computeTouchLookAccel } from '../src/player/PlayerController';
-import { loadGameSettings, type BuildingData, type SumikawaMapData } from '../src/types/map';
+import { DIFFICULTY_CONFIG, loadGameSettings, type BuildingData, type SumikawaMapData } from '../src/types/map';
 import { MapData } from '../src/world/MapData';
 
 function createLargeSyntheticMap(houseCount: number): SumikawaMapData {
@@ -348,5 +350,92 @@ describe('オンライン対戦コア仕様と軽量化ロジック', () => {
     hostSess.leaveRoom();
     expect(hostSess.getSnapshot().hostWins).toBe(0);
     expect(hostSess.getSnapshot().guestWins).toBe(0);
+  });
+
+  it('最善AI用の安全回避経路・閃光判定・先回り追跡・あおりカメラ計算が正しく動作する', () => {
+    // 1) NavGraph.findSafePath: ノード1に鬼がいる場合は迂回ノード3を通る
+    const safeGraph = new NavGraph([
+      { id: 0, x: 0, z: 0, neighbors: [1, 3], roadType: 'tertiary' },
+      { id: 1, x: 50, z: 0, neighbors: [0, 2], roadType: 'tertiary' },
+      { id: 2, x: 100, z: 0, neighbors: [1, 3], roadType: 'tertiary' },
+      { id: 3, x: 50, z: 75, neighbors: [0, 2], roadType: 'tertiary' },
+    ]);
+    expect(safeGraph.findPath(0, 2)).toEqual([0, 1, 2]);
+    expect(safeGraph.findSafePath(0, 2, [{ x: 50, z: 0 }])).toEqual([0, 3, 2]);
+
+    // 2) smartMode の SurvivorAI は壁越しでは閃光を無駄撃ちせず、視線が通る近距離のみ発動する
+    const rawWallMap = createLargeSyntheticMap(0);
+    rawWallMap.buildings.push({
+      polygon: [
+        [96, 3],
+        [104, 3],
+        [104, 6],
+        [96, 6],
+      ],
+      height: 8,
+      category: 'commercial',
+    });
+    const wallMap = new MapData(rawWallMap);
+    const wallCollision = new CollisionSystem(wallMap);
+    const wallGraph = new NavGraph(rawWallMap.navNodes);
+    const smartSurv = new SurvivorAI(
+      1,
+      100,
+      0,
+      wallMap,
+      wallGraph,
+      wallCollision,
+      [],
+      undefined,
+      undefined,
+      undefined,
+      1.0,
+      true
+    );
+    // 壁の向こう (100, 8) の鬼には閃光を発動しない
+    smartSurv.update(0.1, [{ x: 100, y: 0, z: 8 }], { x: 200, z: 0 }, 7, true);
+    expect(smartSurv.justFlashedOni).toBe(false);
+    expect(smartSurv.flashCharges).toBe(2);
+
+    // 壁なしの位置 (108, 0) に鬼がいる場合は閃光を発動する
+    smartSurv.update(0.1, [{ x: 108, y: 0, z: 0 }], { x: 200, z: 0 }, 7, true);
+    expect(smartSurv.justFlashedOni).toBe(true);
+    expect(smartSurv.flashCharges).toBe(1);
+
+    // 3) smartMode の ChaserAI: flank ヒント＆視線切れ延長捜索が破綻なく機能する
+    const smartChaser = new ChaserAI(100, -20, wallMap, wallGraph, wallCollision, DIFFICULTY_CONFIG.hard, true);
+    smartChaser.yaw = 0; // +Z 向きで正面の逃走者を視認
+    smartChaser.update(
+      0.1,
+      { x: 100, y: 0, z: 2, isCrouching: false, flashlightOn: true, noiseLevel: 0.9, hidingSpot: null },
+      { targetVx: 0, targetVz: 5, role: 'flank', goalPos: { x: 200, z: 0 }, stickyHuman: true }
+    );
+    expect(smartChaser.state).toBe('CHASE');
+    // 壁 (z=3..6) の向こうへ隠れて 2.95秒視線切れ（通常2.8秒で捜索落ちするが stickyHuman で CHASE 維持）
+    for (let i = 0; i < 36; i++) {
+      smartChaser.update(
+        0.1,
+        { x: 100, y: 0, z: 12, isCrouching: false, flashlightOn: true, noiseLevel: 0.1, hidingSpot: null },
+        { targetVx: 0, targetVz: 5, role: 'flank', goalPos: { x: 200, z: 0 }, stickyHuman: true }
+      );
+    }
+    expect(smartChaser.state).toBe('CHASE');
+
+    // 4) computeOniFrontTauntCamera: 鬼の正面 2.8m と壁クランプ
+    const camOpen = computeOniFrontTauntCamera({ oniX: 10, oniY: 2, oniZ: 20, oniModelYaw: 0 });
+    expect(camOpen.camX).toBeCloseTo(10, 5);
+    expect(camOpen.camY).toBeCloseTo(3.65, 5);
+    expect(camOpen.camZ).toBeCloseTo(22.8, 5);
+    expect(camOpen.lookY).toBeCloseTo(3.48, 5);
+
+    const camWall = computeOniFrontTauntCamera({
+      oniX: 10,
+      oniY: 2,
+      oniZ: 20,
+      oniModelYaw: 0,
+      desiredDist: 2.8,
+      safeDist: 1.2,
+    });
+    expect(camWall.camZ).toBeCloseTo(21.2, 5);
   });
 });

@@ -209,13 +209,14 @@ export class RemoteEntityInterpolator {
     }
   }
 
-  public getRemotePosition(): { x: number; y: number; z: number; yaw: number; speed: number } {
+  public getRemotePosition(): { x: number; y: number; z: number; yaw: number; speed: number; isCrouching: boolean } {
     return {
       x: this.remoteInterp.x,
       y: this.remoteInterp.y,
       z: this.remoteInterp.z,
       yaw: this.remoteInterp.yaw,
       speed: this.remoteInterp.speed,
+      isCrouching: (this.remoteNetState?.cr ?? 0) === 1,
     };
   }
 
@@ -289,6 +290,7 @@ export class RemoteEntityInterpolator {
       const st = this.remoteNetState;
       const isStunned = (st?.st ?? 0) > 0;
       const isAlerting = (st?.wl ?? 0) > 0;
+      const isCrouching = (st?.cr ?? 0) === 1;
       const isChasing = this.remoteInterp.speed > 5.4;
       this.remoteChaserMesh.update(
         dt,
@@ -301,7 +303,9 @@ export class RemoteEntityInterpolator {
         localX,
         localZ,
         isStunned,
-        isAlerting
+        isAlerting,
+        0,
+        isCrouching
       );
       this.remoteInterp.stepAccum += Math.hypot(this.remoteInterp.x - prevRx, this.remoteInterp.z - prevRz);
       if (this.remoteInterp.stepAccum >= 0.92) {
